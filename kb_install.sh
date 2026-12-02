@@ -11,8 +11,6 @@ MAX_CONNECTIONS=5000
 #MaxRequestWorkers 4096
 MAX_CONNECTIONS_WORKERS=5000
 
-KILLBOT_ACCOUNT_TOKEN="p6CmXezQY"
-
 MAX_OPEN_FILES=1000000
 MAX_OPEN_FILES_SYS=3000000
 MAX_PROCESSES=20000
@@ -20,17 +18,51 @@ KILLBOT_SESSION_LIFETIME=86400 #sec
 
 set -e # Exit immediately if any command fails
 
-# Optional git ref for raw downloads (branch, tag, or commit).
-# UpdateAll.sh passes KB_GIT_REF. Default is the test branch while we debug.
+# Repository for html/ and sh/ downloads.
+#   ./kb_install.sh            KillBot-Group/killbot, branch main
+#   ./kb_install.sh main       same
+#   ./kb_install.sh test       KillBot-Group/killbot-test, branch main
+#   KB_GIT_REPO=test ./kb_install.sh
+# KB_GIT_REF selects a branch, tag, or commit inside that repository (default main).
+KB_MAIN_REPO="KillBot-Group/killbot"
+KB_TEST_REPO="KillBot-Group/killbot-test"
+KB_CHOICE=""
+if [[ -z "${KB_GIT_REPO:-}" && -n "${1:-}" && "$1" != -* ]]; then
+  case "$1" in
+    test|main)
+      KB_CHOICE="$1"
+      shift
+      ;;
+  esac
+fi
 if [[ -z "${KB_GIT_REF:-}" && -n "${1:-}" && "$1" != -* ]]; then
   KB_GIT_REF="$1"
 fi
-KB_GIT_REF="${KB_GIT_REF:-test}"
+case "${KB_GIT_REPO:-${KB_CHOICE:-main}}" in
+  ""|main|killbot|"${KB_MAIN_REPO}")
+    KB_GIT_REPO="${KB_MAIN_REPO}"
+    ;;
+  test|killbot-test|"${KB_TEST_REPO}")
+    KB_GIT_REPO="${KB_TEST_REPO}"
+    ;;
+  */*)
+    ;;
+  *)
+    echo "ERROR: unknown repository: ${KB_GIT_REPO:-$KB_CHOICE}" >&2
+    exit 1
+    ;;
+esac
+KB_GIT_REF="${KB_GIT_REF:-main}"
 if [[ ! "$KB_GIT_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$KB_GIT_REF" == *..* ]]; then
-  echo "ERROR: invalid KB_GIT_REF: ${KB_GIT_REF}"
+  echo "ERROR: invalid KB_GIT_REF: ${KB_GIT_REF}" >&2
   exit 1
 fi
-KB_GIT_RAW="https://raw.githubusercontent.com/grigoriy-melnikov/KillBot/${KB_GIT_REF}"
+if [[ ! "$KB_GIT_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: invalid KB_GIT_REPO: ${KB_GIT_REPO}" >&2
+  exit 1
+fi
+KB_GIT_RAW="https://raw.githubusercontent.com/${KB_GIT_REPO}/${KB_GIT_REF}"
+echo "KillBot files: ${KB_GIT_RAW}"
 
 kb_download() {
   local dest="$1"
@@ -61,6 +93,38 @@ kb_sysctl_system() {
         echo "Warning: some sysctl keys could not be applied (missing in this kernel). Continuing."
     fi
 }
+
+# MPTCP: turn multipath TCP off now and keep it off after reboot.
+# A kernel without net.mptcp.enabled has no MPTCP; that is already safe.
+kb_disable_mptcp() {
+    local conf="/etc/sysctl.d/99-disable-mptcp.conf"
+    local current=""
+    echo "Disabling MPTCP (net.mptcp.enabled=0)..."
+    sudo mkdir -p /etc/sysctl.d
+    echo "net.mptcp.enabled = 0" | sudo tee "$conf" >/dev/null
+    if sudo sysctl -w net.mptcp.enabled=0 >/dev/null 2>&1; then
+        echo "MPTCP disabled in the running kernel."
+    else
+        echo "Warning: net.mptcp.enabled is absent in this kernel (MPTCP not present). Continuing."
+    fi
+    if sudo sysctl net.mptcp.enabled >/dev/null 2>&1; then
+        current="$(sudo sysctl -n net.mptcp.enabled 2>/dev/null || true)"
+        echo "net.mptcp.enabled = ${current:-unknown}"
+        if [ "$current" != "0" ]; then
+            echo "Warning: MPTCP is still enabled."
+        fi
+    else
+        echo "This kernel has no MPTCP sysctl (already safe)."
+    fi
+    return 0
+}
+kb_disable_mptcp
+
+if [ -d /opt/killbot/backups ]; then
+    sudo rm -rf /opt/killbot/backups
+    echo "Removed /opt/killbot/backups"
+fi
+sudo rm -f /opt/killbot/backup_send.sh /opt/killbot/backup_restore.sh
 
 # PHP2Shell (CVE-2026-109618, CVE-2026-109619): unauthenticated RCE in the
 # interpreter. Fixed in 8.2.35 / 8.3.36 / 8.4.27 / 8.5.12. PHP 8.1 is EOL
@@ -120,21 +184,21 @@ kb_enable_ondrej_php_ppa() {
     sudo add-apt-repository -y universe || true
     if ! sudo add-apt-repository -y ppa:ondrej/php; then
         echo "WARNING: could not add ppa:ondrej/php; trying Ubuntu packages only."
-        sudo apt-get update -y || true
+        sudo apt-get update -y --allow-releaseinfo-change || true
         return 1
     fi
-    if sudo apt-get update -y; then
+    if sudo apt-get update -y --allow-releaseinfo-change; then
         echo "ppa:ondrej/php is enabled."
         return 0
     fi
     echo "WARNING: ppa:ondrej/php has no packages for Ubuntu ${OS_VERSION}; using noble."
-    if kb_php_rewrite_ondrej_suite noble && sudo apt-get update -y; then
+    if kb_php_rewrite_ondrej_suite noble && sudo apt-get update -y --allow-releaseinfo-change; then
         echo "ppa:ondrej/php is enabled (noble packages on Ubuntu ${OS_VERSION})."
         return 0
     fi
     echo "WARNING: ppa:ondrej/php noble packages failed to load; removing it."
     sudo add-apt-repository -y --remove ppa:ondrej/php || true
-    sudo apt-get update -y || true
+    sudo apt-get update -y --allow-releaseinfo-change || true
     return 1
 }
 
@@ -432,8 +496,11 @@ kb_install_patched_php() {
     kb_apache_restart
 }
 
-# Distro nginx on Ubuntu 22.04 is 1.18 (critical CVEs). Official stable is 1.30.x
-# (http2 on; not listen ... ssl http2). Skip if already 1.26+.
+# Distro nginx on Ubuntu 22.04 is 1.18. 1.30.6 and older are missing the
+# 1.30.7 fixes (HTTP/2 memory corruption, HTTP/2 use-after-free, SSL body loop).
+# Minimum is 1.30.7. A newer stable build is accepted. Existing /etc/nginx stays.
+# nginx.org still lists plucky, but that suite stopped at 1.28.2. noble has 1.30.7.
+KB_NGINX_MIN="1.30.7"
 kb_nginx_version() {
     nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
 }
@@ -441,7 +508,7 @@ kb_nginx_version() {
 kb_nginx_is_current() {
     local ver="$1"
     [[ -n "$ver" ]] || return 1
-    dpkg --compare-versions "$ver" ge "1.26.0"
+    dpkg --compare-versions "$ver" ge "$KB_NGINX_MIN"
 }
 
 kb_nginx_ubuntu_codename() {
@@ -455,8 +522,23 @@ kb_nginx_ubuntu_codename() {
     esac
 }
 
+# True when that nginx.org stable suite publishes nginx >= KB_NGINX_MIN.
+kb_nginx_dist_has_min() {
+    local codename="$1" line base vers
+    vers="$(curl -fsSL "https://nginx.org/packages/ubuntu/dists/${codename}/nginx/binary-amd64/Packages.gz" 2>/dev/null | gzip -dc 2>/dev/null | awk '$1=="Package:" {pkg=$2} $1=="Version:" && pkg=="nginx" {print $2}' || true)"
+    [ -n "$vers" ] || return 1
+    while read -r line; do
+        [ -n "$line" ] || continue
+        base="${line%%-*}"
+        if dpkg --compare-versions "$base" ge "$KB_NGINX_MIN"; then
+            return 0
+        fi
+    done <<< "$vers"
+    return 1
+}
+
 kb_enable_nginx_official_repo() {
-    local codename keyring listfile pinfile
+    local codename keyring listfile pinfile preferred
     sudo apt-get install -y curl gnupg ca-certificates lsb-release
     keyring="/usr/share/keyrings/nginx-archive-keyring.gpg"
     listfile="/etc/apt/sources.list.d/nginx.list"
@@ -468,14 +550,19 @@ kb_enable_nginx_official_repo() {
         echo "ERROR: nginx.org signing key fingerprint mismatch." >&2
         return 1
     fi
-    codename="$(kb_nginx_ubuntu_codename)"
-    if ! curl -fsSL "https://nginx.org/packages/ubuntu/dists/${codename}/InRelease" >/dev/null 2>&1; then
-        echo "WARNING: nginx.org has no ${codename} packages; using noble."
+    preferred="$(kb_nginx_ubuntu_codename)"
+    if kb_nginx_dist_has_min "$preferred"; then
+        codename="$preferred"
+    elif [ "$preferred" != "noble" ] && kb_nginx_dist_has_min noble; then
+        echo "WARNING: nginx.org ${preferred} has no nginx >= ${KB_NGINX_MIN}. Using noble packages."
         codename="noble"
+    else
+        echo "ERROR: nginx.org has no nginx >= ${KB_NGINX_MIN} for ${preferred} or noble." >&2
+        return 1
     fi
     echo "deb [signed-by=${keyring}] https://nginx.org/packages/ubuntu ${codename} nginx" | sudo tee "$listfile" >/dev/null
     printf 'Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n' | sudo tee "$pinfile" >/dev/null
-    sudo apt-get update -y
+    sudo apt-get update -y --allow-releaseinfo-change
     echo "nginx.org stable repo enabled (${codename})."
 }
 
@@ -491,22 +578,45 @@ kb_nginx_ensure_sites_enabled() {
     fi
 }
 
+kb_nginx_install_pkg() {
+    local debver base best=""
+    while read -r debver; do
+        [ -n "$debver" ] || continue
+        base="${debver%%-*}"
+        if dpkg --compare-versions "$base" ge "$KB_NGINX_MIN"; then
+            if [ -z "$best" ] || dpkg --compare-versions "$base" gt "${best%%-*}"; then
+                best="$debver"
+            fi
+        fi
+    done < <(apt-cache madison nginx 2>/dev/null | awk '{print $3}')
+    if [ -z "$best" ]; then
+        echo "ERROR: nginx.org has no nginx package >= ${KB_NGINX_MIN}." >&2
+        apt-cache madison nginx >&2 || true
+        return 1
+    fi
+    echo "Installing nginx ${best}. Existing /etc/nginx (sites-available, sites-enabled, conf.d) is kept."
+    sudo DEBIAN_FRONTEND=noninteractive apt-get -y \
+        -o Dpkg::Options::="--force-confold" \
+        -o Dpkg::Options::="--force-confdef" \
+        install "nginx=${best}"
+}
+
 kb_install_current_nginx() {
     local ver
     ver="$(kb_nginx_version)"
     if kb_nginx_is_current "$ver"; then
-        echo "nginx ${ver} is new enough (need 1.26+). Skipping nginx.org repo."
+        echo "nginx ${ver} is ${KB_NGINX_MIN} or newer. Skipping package install."
         kb_nginx_ensure_sites_enabled
         return 0
     fi
 
-    echo "nginx ${ver:-not installed} is outdated (Ubuntu 22.04 ships 1.18 with critical CVEs). Installing official stable from nginx.org..."
+    echo "nginx ${ver:-not installed} is below ${KB_NGINX_MIN}. Installing official stable from nginx.org..."
     kb_enable_nginx_official_repo
-    sudo DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::="--force-confold" install nginx
+    kb_nginx_install_pkg
     kb_nginx_ensure_sites_enabled
     ver="$(kb_nginx_version)"
     if ! kb_nginx_is_current "$ver"; then
-        echo "ERROR: nginx ${ver:-not installed} is still below 1.26 after the official-repo install." >&2
+        echo "ERROR: nginx ${ver:-not installed} is still below ${KB_NGINX_MIN} after the official-repo install." >&2
         nginx -v >&2 || true
         exit 1
     fi
@@ -520,7 +630,14 @@ $nrconf{kernelhints} = 0;
 $nrconf{ucodehints} = 0;
 NREOF
 
-sudo apt update
+# ondrej/php changed its InRelease Label to "PPA for PHP (deprecated)".
+# apt stops until that change is accepted. The flag accepts a Label change only.
+sudo mkdir -p /etc/apt/apt.conf.d
+sudo tee /etc/apt/apt.conf.d/99killbot-allow-releaseinfo-label >/dev/null <<'EOF'
+APT::Get::AllowReleaseInfoChange::Label "true";
+EOF
+
+sudo apt update --allow-releaseinfo-change
 
 rm -rf /var/log/apache2/*
 rm -rf /var/log/killbot/*
@@ -530,11 +647,19 @@ if [ -f /opt/killbot/f2b/subnet-monitor.sh ]; then
   chmod +x /opt/killbot/f2b/subnet-monitor.sh 2>/dev/null || true
   bash /opt/killbot/f2b/subnet-monitor.sh clear || true
 fi
+if [ -f /opt/killbot/f2b/scanner-404.sh ]; then
+  chmod +x /opt/killbot/f2b/scanner-404.sh 2>/dev/null || true
+  bash /opt/killbot/f2b/scanner-404.sh clear || true
+fi
+if [ -f /opt/killbot/f2b/scanner-probe.sh ]; then
+  chmod +x /opt/killbot/f2b/scanner-probe.sh 2>/dev/null || true
+  bash /opt/killbot/f2b/scanner-probe.sh clear || true
+fi
 
 # unblock traffic if anything is still blocked
-if [ -f /opt/killbot/f2b/unblock_traffic.sh ]; then
-  chmod +x /opt/killbot/f2b/unblock_traffic.sh 2>/dev/null || true
-  bash /opt/killbot/f2b/unblock_traffic.sh || true
+if [ -f /opt/killbot/f2b/unblock_all_countries.sh ]; then
+  chmod +x /opt/killbot/f2b/unblock_all_countries.sh 2>/dev/null || true
+  bash /opt/killbot/f2b/unblock_all_countries.sh || true
 fi
 
 sudo apt install -y needrestart
@@ -608,13 +733,42 @@ else
     exit 1
 fi
 
-sudo apt update -y
+sudo apt update -y --allow-releaseinfo-change
 
 sudo apt install -y apache2 software-properties-common ca-certificates gnupg
 kb_install_patched_php
 
-# ping.txt exists only after a successful health check; it may be absent.
-sudo chown -R -h www-data:www-data /var/www/html 2>&1 | grep -vF 'ping.txt' || true
+# www-data may read the site. It must not create or overwrite files there.
+kb_lock_web_tree() {
+    local dir f
+    [ -d /var/www/html ] || return 0
+    chown -R -h root:root /var/www/html 2>&1 | grep -vF 'ping.txt' || true
+    find /var/www/html -type d -exec chmod 755 {} +
+    find /var/www/html -type f -exec chmod 644 {} +
+    for dir in /var/www/html /var/www/html/solver /var/www/html/solver_tools; do
+        [ -d "$dir" ] || continue
+        chown root:root "$dir"
+        chmod 755 "$dir"
+    done
+    for f in /var/www/html/solver_tools/settings.php /var/www/settings.php; do
+        if [ -f "$f" ]; then
+            chown root:www-data "$f"
+            chmod 640 "$f"
+        fi
+    done
+}
+kb_lock_web_tree
+
+# le_receive_cert.php runs as www-data (mod_php, no sudo). Domain dirs and
+# existing pem files are often root:root, so writing fullchain.pem fails.
+kb_ssl_writable_for_receive() {
+    sudo mkdir -p /opt/killbot/ssl
+    sudo chown -R www-data:www-data /opt/killbot/ssl
+    sudo find /opt/killbot/ssl -type d -exec chmod 2775 {} +
+    sudo find /opt/killbot/ssl -type f -name 'privkey.pem' -exec chmod 640 {} +
+    sudo find /opt/killbot/ssl -type f ! -name 'privkey.pem' -exec chmod 644 {} +
+    echo "  permissions OK: /opt/killbot/ssl (www-data can write certificates)"
+}
 
 sudo a2enmod ssl
 sudo a2enmod rewrite
@@ -623,6 +777,10 @@ sudo a2enmod proxy_http
 sudo a2enmod headers
 sudo a2enmod remoteip
 sudo a2enmod setenvif
+if [ -d /var/log/apache2 ]; then
+    sudo chgrp www-data /var/log/apache2 2>/dev/null || true
+    sudo chmod 2775 /var/log/apache2 2>/dev/null || true
+fi
 sudo tee /etc/apache2/conf-available/killbot-logformat.conf > /dev/null <<'EOF'
 # combined + kbRes kbUserID kbSession kbCheck (NONE if the cookie is missing)
 SetEnvIf Request_URI "^" KB_LOG_KBRES=NONE
@@ -806,6 +964,8 @@ replace_if_not_equal() {
 
 # Add directives
 replace_if_not_equal "worker_connections 768;" "worker_connections 5000;"
+replace_if_not_equal "server_tokens on;" "server_tokens off;"
+add_if_missing "server_tokens" "server_tokens off;"
 add_if_missing "server_names_hash_bucket_size" "server_names_hash_bucket_size 128;"
 add_if_missing "client_max_body_size" "client_max_body_size 256M;"
 
@@ -841,6 +1001,113 @@ location = /too_many_requests.html {
 EOF
 chmod 644 "$ERROR_PAGES_INC"
 echo "✅ Created ${ERROR_PAGES_INC}"
+
+# SQL injection maps belong in http{} (conf.d). Server blocks only include the deny snippet.
+kb_write_nginx_sqli_conf() {
+    sudo mkdir -p /etc/nginx/conf.d /etc/nginx/snippets /var/log/nginx
+    sudo tee /etc/nginx/conf.d/sql_injection.conf >/dev/null << 'EOF'
+# ============================================================
+# SQL INJECTION PROTECTION FOR NGINX
+# ============================================================
+
+# UNION SELECT, UNION ALL SELECT
+map $request_uri $sqli_union {
+    default 0;
+    "~*union(?:\s|%20|\+)+(?:all(?:\s|%20|\+)+)?select" 1;
+}
+
+# Time-based SQL injection
+map $request_uri $sqli_time {
+    default 0;
+    "~*(?:sleep|benchmark|pg_sleep)\s*(?:\(|%28)" 1;
+    "~*waitfor(?:\s|%20|\+)+delay" 1;
+}
+
+# SQL system tables and schemas
+map $request_uri $sqli_schema {
+    default 0;
+    "~*information_schema" 1;
+    "~*mysql(?:\.|%2e)user" 1;
+    "~*pg_catalog" 1;
+}
+
+# Dangerous SQL functions
+map $request_uri $sqli_functions {
+    default 0;
+    "~*(?:load_file|extractvalue|updatexml)\s*(?:\(|%28)" 1;
+    "~*into(?:\s|%20|\+)+(?:out|dump)file" 1;
+}
+
+# Boolean-based SQL injection
+map $request_uri $sqli_boolean {
+    default 0;
+    "~*(?:%27|%22|')(?:\s|%20|\+)*(?:or|and)(?:\s|%20|\+)+(?:[0-9]+(?:\s|%20|\+)*=(?:\s|%20|\+)*[0-9]+)" 1;
+    "~*(?:%27|')(?:\s|%20|\+)*or(?:\s|%20|\+)+(?:%27|')?[a-z0-9]+(?:%27|')?=(?:%27|')?[a-z0-9]+" 1;
+}
+
+# Stacked SQL queries
+map $request_uri $sqli_stacked {
+    default 0;
+    "~*(?:;|%3b)(?:\s|%20|\+)*(?:drop|truncate|alter|delete|insert|update)(?:\s|%20|\+)+" 1;
+}
+
+# SQL comments combined with suspicious statements
+map $request_uri $sqli_comments {
+    default 0;
+    "~*(?:--|%2d%2d|%23|%2f%2a).*(?:union|select|sleep|benchmark)" 1;
+}
+
+# Combine all detection rules
+map "$sqli_union:$sqli_time:$sqli_schema:$sqli_functions:$sqli_boolean:$sqli_stacked:$sqli_comments" $sql_injection {
+    default 0;
+    "~1" 1;
+}
+
+# Enable separate logging only for detected requests
+map $sql_injection $sql_injection_log {
+    0 0;
+    1 1;
+}
+
+# SQL injection log format
+log_format sql_attack
+    '$time_iso8601 '
+    'ip=$remote_addr '
+    'forwarded="$http_x_forwarded_for" '
+    'host="$host" '
+    'method="$request_method" '
+    'uri="$request_uri" '
+    'status=$status '
+    'user_agent="$http_user_agent"';
+
+# Separate log file
+access_log /var/log/nginx/sql_injection.log sql_attack if=$sql_injection_log;
+EOF
+    sudo tee /etc/nginx/snippets/sql-injection.conf >/dev/null << 'EOF'
+# $sql_injection is set by /etc/nginx/conf.d/sql_injection.conf (http context).
+if ($sql_injection) {
+    return 403;
+}
+EOF
+    sudo chmod 644 /etc/nginx/conf.d/sql_injection.conf /etc/nginx/snippets/sql-injection.conf
+    echo "SQL injection nginx rules: /etc/nginx/conf.d/sql_injection.conf"
+}
+
+# Block download of .svn, .git and other hidden paths.
+# ACME and Bitrix .default and .tmb folders stay reachable.
+kb_write_block_hidden_files_snippet() {
+    sudo mkdir -p /etc/nginx/snippets
+    sudo tee /etc/nginx/snippets/block-hidden-files.conf >/dev/null << 'EOF'
+# Block hidden files and directories, including nested paths.
+# Keep ACME challenges, Bitrix .default and .tmb folders, and .json paths accessible.
+location ~ (^|/)\.(?!well-known(?:/|$)|default(?:/|$)|json(?:/|$)|tmb(?:/|$)) {
+    return 403;
+}
+EOF
+    sudo chmod 644 /etc/nginx/snippets/block-hidden-files.conf
+}
+kb_write_nginx_sqli_conf
+kb_write_block_hidden_files_snippet
 
 add_if_missing 'limit_req zone=per_host' 'limit_req zone=per_host burst=150 nodelay;'
 add_if_missing 'limit_req_zone "\$host"' 'limit_req_zone "\$host" zone=per_host:40m rate=500r/s;'
@@ -1115,12 +1382,37 @@ if ! grep -qE '^[[:space:]]*ListenBacklog[[:space:]]' "$CONFIG_FILE"; then
 fi
 kb_apache_restart
 
+# true: replace X-Real-IP and X-Forwarded-For with the connecting address.
+# false: append that address to X-Forwarded-For and keep a client X-Real-IP.
+kb_overwrite_forwarded_ip=1
+if [ -f /opt/killbot/settings.php ]; then
+    kb_fwd="$(php -d display_errors=0 -r 'include "/opt/killbot/settings.php"; if (!isset($kb_overwrite_forwarded_ip)) { echo "1"; } else { echo empty($kb_overwrite_forwarded_ip) ? "0" : "1"; }' 2>/dev/null || echo 1)"
+    kb_fwd="${kb_fwd//$'\r'/}"
+    kb_fwd="${kb_fwd##*$'\n'}"
+    if [ "$kb_fwd" = "0" ]; then
+        kb_overwrite_forwarded_ip=0
+    fi
+fi
+if [ "$kb_overwrite_forwarded_ip" = "1" ]; then
+    KB_NGINX_IP_HEADERS='        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;'
+else
+    KB_NGINX_IP_HEADERS='        set $kb_x_real_ip $http_x_real_ip;
+        if ($kb_x_real_ip = "") {
+            set $kb_x_real_ip $remote_addr;
+        }
+        proxy_set_header X-Real-IP $kb_x_real_ip;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;'
+fi
+
 sudo sudo tee /etc/nginx/sites-available/$CURRENT_SERVER_IP.conf > /dev/null <<EOF
 server {
     listen 80;
     server_name $CURRENT_SERVER_IP;
 
     include /etc/nginx/conf.d/killbot-too-many-requests.inc;
+    include /etc/nginx/snippets/sql-injection.conf;
+    include /etc/nginx/snippets/block-hidden-files.conf;
 
     # uncomment this during a DDoS
     #return 444;
@@ -1143,7 +1435,9 @@ server {
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host "127.0.0.1";
         proxy_buffering off;
-        allow 127.0.0.1;        
+        allow 127.0.0.1;
+        allow 193.232.92.74;
+        allow 135.181.56.231;
         deny all;
     }
 
@@ -1155,8 +1449,7 @@ server {
 
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host \$host;
-      #  proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+${KB_NGINX_IP_HEADERS}
     }
 }
 server {
@@ -1168,6 +1461,8 @@ server {
     ssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;
 
     include /etc/nginx/conf.d/killbot-too-many-requests.inc;
+    include /etc/nginx/snippets/sql-injection.conf;
+    include /etc/nginx/snippets/block-hidden-files.conf;
 
     if (\$trash_request = 1) {
         return 444;
@@ -1185,7 +1480,7 @@ server {
 
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+${KB_NGINX_IP_HEADERS}
         proxy_set_header X-Forwarded-Proto \$scheme;
     }
 }
@@ -1199,6 +1494,8 @@ server {
     server_name _;
 
     include /etc/nginx/conf.d/killbot-too-many-requests.inc;
+    include /etc/nginx/snippets/sql-injection.conf;
+    include /etc/nginx/snippets/block-hidden-files.conf;
 
     # uncomment this during a DDoS
     #return 444;
@@ -1222,7 +1519,9 @@ server {
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host "127.0.0.1";
         proxy_buffering off;
-        allow 127.0.0.1;        
+        allow 127.0.0.1;
+        allow 193.232.92.74;
+        allow 135.181.56.231;
         deny all;
     }
 
@@ -1259,8 +1558,7 @@ server {
 
         proxy_pass http://127.0.0.1:8080;
         proxy_set_header Host \$host;
-       # proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+${KB_NGINX_IP_HEADERS}
 
         # For all remaining junk
         #return 444;
@@ -1268,10 +1566,13 @@ server {
 }
 
 server {
-    listen 443 ssl default_server;    
+    listen 443 ssl default_server;
+    http2 on;
     server_name _;
 
     include /etc/nginx/conf.d/killbot-too-many-requests.inc;
+    include /etc/nginx/snippets/sql-injection.conf;
+    include /etc/nginx/snippets/block-hidden-files.conf;
 
     # uncomment this during a DDoS
     #return 444;
@@ -1308,8 +1609,9 @@ server {
 
         if (\$kb_should_block) { return 444; }
 
-        proxy_ssl_server_name on;
-        proxy_ssl_name \$host;
+        # Do not send the unknown Host as SNI. Apache then uses the
+        # catch-all :8443 vhost and rewrites to empty.php.
+        proxy_ssl_server_name off;
         proxy_ssl_verify off;
 
         proxy_http_version 1.1;
@@ -1317,8 +1619,7 @@ server {
 
         proxy_pass https://127.0.0.1:8443;
         proxy_set_header Host \$host;
-        #proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+${KB_NGINX_IP_HEADERS}
         #proxy_set_header X-Forwarded-Proto \$scheme;
         #proxy_set_header X-Forwarded-Host \$host;
         #proxy_set_header X-Forwarded-Port \$server_port;
@@ -1352,14 +1653,11 @@ sudo sudo tee /etc/apache2/sites-available/000-default.conf > /dev/null <<EOF
     RewriteCond %{REQUEST_URI} !^/le_custom_server/request.php$
     RewriteRule ^ /empty.php [L]
 
-    ErrorLog ${APACHE_LOG_DIR}/error.log
-    CustomLog ${APACHE_LOG_DIR}/access.log combined
+    ErrorLog /error.log
+    CustomLog /access.log combined
 
 </VirtualHost>
 <VirtualHost 127.0.0.1:8443>
-    ServerName $CURRENT_SERVER_IP
-    ServerAlias 127.0.0.1 localhost
-
     ServerAdmin webmaster@localhost
     DocumentRoot /var/www/html
 
@@ -1381,44 +1679,19 @@ sudo sudo tee /etc/apache2/sites-available/000-default.conf > /dev/null <<EOF
 
     SSLEngine on
 
-    SSLCertificateFile      /etc/ssl/certs/ssl-cert-snakeoil.pem
+    SSLCertificateFile /etc/ssl/certs/ssl-cert-snakeoil.pem
     SSLCertificateKeyFile /etc/ssl/private/ssl-cert-snakeoil.key
 
-    ErrorLog ${APACHE_LOG_DIR}/error.log
-    CustomLog ${APACHE_LOG_DIR}/access.log combined
+    ErrorLog /error.log
+    CustomLog /access.log combined
 
 </VirtualHost>
-
 <VirtualHost 127.0.0.1:8080>
     ServerName $CURRENT_SERVER_IP
     DocumentRoot /var/www/html
 
     RewriteEngine On
 
-    RewriteCond %{REQUEST_METHOD} ^OPTIONS
-
-    RewriteRule .* - [R=403,L]
-
-  <Directory "/var/www/html">
-        Require all denied
-        <Files "kb.php">
-            Require all granted
-        </Files>
-        <Files "le_receive_cert.php">
-            Require all granted
-        </Files>
-    </Directory>
-</VirtualHost>
-<VirtualHost 127.0.0.1:8443>
-    ServerName $CURRENT_SERVER_IP
-    ServerAlias 127.0.0.1 localhost
-    DocumentRoot /var/www/html
-
-    SSLEngine on
-    SSLCertificateFile      /etc/ssl/certs/ssl-cert-snakeoil.pem
-    SSLCertificateKeyFile /etc/ssl/private/ssl-cert-snakeoil.key
-
-    RewriteEngine On
     RewriteCond %{REQUEST_METHOD} ^OPTIONS
     RewriteRule .* - [R=403,L]
 
@@ -1438,6 +1711,11 @@ EOF
 # A leftover ServerName like \$SERVER_IP makes every HTTPS-to-Apache :8443
 # return 421 (SNI/Host mismatch). 000-default.conf already has :8443.
 sudo a2dissite 000-default-ssl >/dev/null 2>&1 || true
+# 00-site.conf sorts before 000-default.conf ('-' < '0'), so the site vhost
+# becomes Apache's default and unknown Host never reaches empty.php.
+sudo a2ensite 000-default >/dev/null 2>&1 || true
+sudo ln -sfn /etc/apache2/sites-available/000-default.conf /etc/apache2/sites-enabled/0-default.conf
+sudo rm -f /etc/apache2/sites-enabled/000-default.conf
 
 kb_sysctl_system
 sysctl net.ipv4.tcp_syncookies net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_synack_retries || true
@@ -1457,9 +1735,10 @@ sudo chmod -R 755 /var/log/apache2/
 #sudo chown -R www-data:www-data /var/www/html/webroot
 
 #####################
-# Patched PHP (libapache2-mod-php) + mpm_prefork. No php-fpm / mpm_event.
+# Patched PHP (libapache2-mod-php) + mpm_prefork. The distro php-fpm
+# config would send every .php file to FPM, so it stays disabled.
+# Only kb.php is handed to its own pool below.
 echo "Configuring Apache mpm_prefork with patched mod_php..."
-sudo a2dismod proxy_fcgi 2>/dev/null || true
 for fpm_conf in /etc/apache2/conf-enabled/php*-fpm.conf; do
     [[ -e "$fpm_conf" ]] || continue
     sudo a2disconf "$(basename "$fpm_conf" .conf)" || true
@@ -1471,45 +1750,108 @@ fi
 kb_php_enable_apache_module "$KB_PHP_SERIES"
 echo "Enabled Apache module: php${KB_PHP_SERIES} (mpm_prefork, only this series)"
 
-# kb.php / le_receive_cert.php run under Apache and call exec/shell_exec/passthru.
-# solver installer may have put those in apache2/php.ini; take them out so both
-# installers can share a host. CLI php.ini is never touched (Lua verification.php).
-kb_php_keep_kb_php_functions() {
-    local ini fn
+# disable_functions is read only from php.ini at SAPI start. Apache
+# php_admin_value does not apply it, so every mod_php script including
+# get.php is banned in apache2/php.ini. kb.php is the one exception: it is
+# served by its own php-fpm pool, whose admin value still allows
+# exec/shell_exec/passthru/proc_open. kb.php uses them for
+# sudo /etc/init.d/kb. CLI php.ini is never touched.
+kb_php_disable_dangerous_functions() {
+    local ini series sock pool
+    series="${KB_PHP_SERIES}"
     for ini in /etc/php/*/apache2/php.ini; do
         [ -f "$ini" ] || continue
         sudo php /dev/stdin "$ini" <<'PHP'
 <?php
 $ini = $argv[1];
 $src = file_get_contents($ini);
-if ($src === false || !preg_match('/^\s*disable_functions\s*=\s*(.*)$/m', $src, $m)) {
-    exit(0);
+if ($src === false) {
+    fwrite(STDERR, "cannot read {$ini}\n");
+    exit(1);
 }
-$keep = array('exec' => true, 'shell_exec' => true, 'passthru' => true);
-$out = array();
-$removed = array();
-foreach (explode(',', $m[1]) as $fn) {
-    $fn = trim($fn);
-    if ($fn === '') {
-        continue;
+$ban = array(
+    'system' => true,
+    'exec' => true,
+    'shell_exec' => true,
+    'passthru' => true,
+    'popen' => true,
+    'proc_open' => true,
+    'proc_close' => true,
+    'pcntl_exec' => true,
+    'assert' => true,
+);
+$out = $ban;
+if (preg_match('/^\s*disable_functions\s*=\s*(.*)$/m', $src, $m)) {
+    foreach (explode(',', $m[1]) as $fn) {
+        $fn = trim($fn);
+        if ($fn === '') {
+            continue;
+        }
+        $out[$fn] = true;
     }
-    if (isset($keep[$fn])) {
-        $removed[] = $fn;
-        continue;
-    }
-    $out[$fn] = true;
+    $line = 'disable_functions = ' . implode(',', array_keys($out));
+    $src = preg_replace('/^\s*disable_functions\s*=.*$/m', $line, $src, 1);
+} else {
+    $line = 'disable_functions = ' . implode(',', array_keys($out));
+    $src .= "\n" . $line . "\n";
 }
-if (!$removed) {
-    exit(0);
+if (file_put_contents($ini, $src) === false) {
+    fwrite(STDERR, "cannot write {$ini}\n");
+    exit(1);
 }
-$line = 'disable_functions = ' . implode(',', array_keys($out));
-$src = preg_replace('/^\s*disable_functions\s*=.*$/m', $line, $src, 1);
-file_put_contents($ini, $src);
-fwrite(STDERR, "Enabled in {$ini} for kb.php: " . implode(',', $removed) . "\n");
+fwrite(STDERR, "Apache disable_functions in {$ini}: " . implode(',', array_keys($out)) . "\n");
 PHP
     done
+
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "php${series}-fpm"
+    # The package enables a handler for every .php file. Turn that off so
+    # mod_php keeps get.php and the rest. Only kb.php uses the kb pool.
+    sudo a2disconf "php${series}-fpm" >/dev/null 2>&1 || true
+    kb_php_enable_apache_module "$series"
+    sudo a2enmod proxy >/dev/null
+    sudo a2enmod proxy_fcgi >/dev/null
+
+    sock="/run/php/php${series}-fpm-kb.sock"
+    pool="/etc/php/${series}/fpm/pool.d/kb.conf"
+    sudo tee "$pool" >/dev/null <<EOF
+; Only kb.php. exec/shell_exec stay available here and nowhere else.
+[kb]
+user = www-data
+group = www-data
+listen = ${sock}
+listen.owner = www-data
+listen.group = www-data
+listen.mode = 0660
+pm = ondemand
+pm.max_children = 4
+pm.process_idle_timeout = 10s
+clear_env = no
+env[PATH] = /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+php_admin_value[disable_functions] = system,popen,pcntl_exec,assert
+security.limit_extensions = .php
+EOF
+    sudo tee /etc/apache2/conf-available/killbot-php-disable.conf >/dev/null <<EOF
+# Comes after mods-enabled/php.conf, so this SetHandler wins for kb.php only.
+<Files "kb.php">
+    SetHandler "proxy:unix:${sock}|fcgi://localhost"
+</Files>
+EOF
+    sudo a2enconf killbot-php-disable >/dev/null
+    # php-fpm.service has ProtectSystem=full, so /etc is read-only for kb.php
+    # and for "sudo install.sh" started from it. Apache used to run kb.php
+    # without that mount, and config writes worked. Open only the trees
+    # install.sh and certbot still need.
+    sudo mkdir -p /etc/letsencrypt \
+        "/etc/systemd/system/php${series}-fpm.service.d"
+    sudo tee "/etc/systemd/system/php${series}-fpm.service.d/killbot-etc-write.conf" >/dev/null <<EOF
+[Service]
+ReadWritePaths=/etc/apache2 /etc/nginx /etc/letsencrypt /etc/systemd
+EOF
+    sudo systemctl daemon-reload
+    sudo systemctl enable "php${series}-fpm"
+    sudo systemctl restart "php${series}-fpm"
 }
-kb_php_keep_kb_php_functions
+kb_php_disable_dangerous_functions
 #####################
 
 # lua-md5 from apt is under 5.1/5.2. Search 5.1-5.4 so require "md5" finds it
@@ -1559,10 +1901,7 @@ sudo mkdir -p /var/log/killbot/lua
 sudo mkdir -p /opt/killbot/html
 sudo chown -R www-data:www-data /var/log/killbot /var/log/killbot/lua /opt/killbot/lua /opt/killbot/php /opt/killbot/sh /opt/killbot/html
 sudo chown -R www-data:www-data /opt/killbot/settings/
-sudo chown www-data:www-data /opt/killbot/ssl
-sudo chmod 775 /opt/killbot/ssl
-
-echo "  permissions OK: /opt/killbot/ssl (www-data:www-data 775)"
+kb_ssl_writable_for_receive
 
 # /opt/killbot/killbot_revers is written after settings.php so
 # $rewrite_killbot_revers_on_install can be read first.
@@ -1574,7 +1913,7 @@ if [ ! -f /opt/killbot/f2b/block_all_countries_except.config ]; then
 # Set a country code (for example RU, US, DE, FR, etc.)
 # You can list several countries separated by commas: COUNTRY="RU,BY,GE"
 COUNTRIES="RU,BY"
-PORTS="443,80,22"
+PORTS="443,80,22,1984"
 EOC
 fi
 
@@ -1605,17 +1944,181 @@ else
     exit 1
 fi
 
-FILE="/opt/killbot/html/verification_options.php"
-if [ ! -f "$FILE" ]; then
-    kb_download "$FILE" "html/verification_options.php"
-    if [ $? -eq 0 ]; then
-        echo "The verification options have been successfully loaded."
+FILE="/opt/killbot/html/cn.js"
+kb_download "$FILE" "html/cn.js"
+if [ $? -eq 0 ]; then
+    echo "The inline cn.js has been successfully loaded."
+else
+    echo "Error loading inline cn.js."
+    exit 1
+fi
+
+# Keep an existing verification_options.php. Append assignments that the
+# current version has and this file does not, the same way settings.php
+# gains new variables. Values already set by the client stay as they are.
+kb_append_missing_php_vars() {
+    local fresh="$1"
+    local dest="$2"
+    local merger added
+    merger=$(mktemp /tmp/kb_merge_opts.XXXXXX)
+    cat > "$merger" <<'PHP'
+<?php
+$fresh = $argv[1];
+$dest = $argv[2];
+$src = file_get_contents($fresh);
+$dst = file_get_contents($dest);
+if ($src === false || $dst === false) {
+    fwrite(STDERR, "ERROR: cannot read verification options\n");
+    exit(1);
+}
+
+function kb_assigned_names($code) {
+    $names = array();
+    $tokens = token_get_all($code);
+    $n = count($tokens);
+    for ($i = 0; $i < $n; $i++) {
+        $t = $tokens[$i];
+        if (!is_array($t) || $t[0] !== T_VARIABLE) {
+            continue;
+        }
+        $j = $i + 1;
+        while ($j < $n && is_array($tokens[$j]) && in_array($tokens[$j][0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true)) {
+            $j++;
+        }
+        if ($j < $n && $tokens[$j] === '=') {
+            $names[substr($t[1], 1)] = true;
+        }
+    }
+    return $names;
+}
+
+function kb_token_text($t) {
+    return is_array($t) ? $t[1] : $t;
+}
+
+$have = kb_assigned_names($dst);
+$tokens = token_get_all($src);
+$n = count($tokens);
+$starts = array();
+$cursor = 0;
+for ($i = 0; $i < $n; $i++) {
+    $starts[$i] = $cursor;
+    $cursor += strlen(kb_token_text($tokens[$i]));
+}
+
+$blocks = array();
+$added_names = array();
+$seen = array();
+$depth = 0;
+for ($i = 0; $i < $n; $i++) {
+    $t = $tokens[$i];
+    if ($t === '{') {
+        $depth++;
+        continue;
+    }
+    if ($t === '}') {
+        if ($depth > 0) {
+            $depth--;
+        }
+        continue;
+    }
+    if ($depth !== 0 || !is_array($t) || $t[0] !== T_VARIABLE) {
+        continue;
+    }
+    $j = $i + 1;
+    while ($j < $n && is_array($tokens[$j]) && in_array($tokens[$j][0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true)) {
+        $j++;
+    }
+    if ($j >= $n || $tokens[$j] !== '=') {
+        continue;
+    }
+    $name = substr($t[1], 1);
+    $sq = 0;
+    $pa = 0;
+    $cu = 0;
+    $end = null;
+    for ($k = $j + 1; $k < $n; $k++) {
+        $tk = $tokens[$k];
+        if ($tk === '[') { $sq++; continue; }
+        if ($tk === ']') { if ($sq > 0) { $sq--; } continue; }
+        if ($tk === '(') { $pa++; continue; }
+        if ($tk === ')') { if ($pa > 0) { $pa--; } continue; }
+        if ($tk === '{') { $cu++; continue; }
+        if ($tk === '}') { if ($cu > 0) { $cu--; } continue; }
+        if ($tk === ';' && $sq === 0 && $pa === 0 && $cu === 0) {
+            $end = $starts[$k] + 1;
+            break;
+        }
+    }
+    if ($end === null || isset($seen[$name])) {
+        continue;
+    }
+    $seen[$name] = true;
+    if (isset($have[$name])) {
+        continue;
+    }
+    $from = $starts[$i];
+    for ($p = $i - 1; $p >= 0; $p--) {
+        $prev = $tokens[$p];
+        if (is_array($prev) && in_array($prev[0], array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT), true)) {
+            $from = $starts[$p];
+            continue;
+        }
+        break;
+    }
+    $block = ltrim(substr($src, $from, $end - $from), "\r\n");
+    if ($block === '') {
+        continue;
+    }
+    $blocks[] = $block;
+    $added_names[] = '$' . $name;
+}
+
+if (count($blocks) > 0) {
+    if ($dst !== '' && substr($dst, -1) !== "\n") {
+        $dst .= "\n";
+    }
+    $dst .= "\n" . implode("\n\n", $blocks);
+    if (substr($dst, -1) !== "\n") {
+        $dst .= "\n";
+    }
+    if (file_put_contents($dest, $dst, LOCK_EX) === false) {
+        fwrite(STDERR, "ERROR: cannot write $dest\n");
+        exit(1);
+    }
+}
+echo implode(' ', $added_names);
+PHP
+    if ! added=$(php -d display_errors=stderr "$merger" "$fresh" "$dest"); then
+        rm -f "$merger"
+        echo "ERROR: failed to add missing verification options to $dest" >&2
+        return 1
+    fi
+    rm -f "$merger"
+    added="${added//$'\r'/}"
+    added="${added//$'\n'/ }"
+    if [ -n "$added" ]; then
+        echo "Added to $dest: $added"
     else
-        echo "Error loading the verification options."
+        echo "Keep existing settings: $dest"
+    fi
+}
+
+FILE="/opt/killbot/html/verification_options.php"
+UPSTREAM="/tmp/kb_verification_options_upstream.php"
+if ! kb_download "$UPSTREAM" "html/verification_options.php"; then
+    echo "Error loading the verification options."
+    exit 1
+fi
+if [ ! -s "$FILE" ]; then
+    mv "$UPSTREAM" "$FILE"
+    echo "The verification options have been successfully loaded."
+else
+    if ! kb_append_missing_php_vars "$UPSTREAM" "$FILE"; then
+        rm -f "$UPSTREAM"
         exit 1
     fi
-else
-    echo "Keep existing settings: $FILE"
+    rm -f "$UPSTREAM"
 fi
 
 FILE="/opt/killbot/html/verification_options_example.php"
@@ -1656,13 +2159,19 @@ $kb_le_letsencrypt_dir = '/etc/letsencrypt';
 // Ignored when $kb_accept_centralized_certs is false.
 $kb_le_remove_local_letsencrypt = true;
 
-// Inline /js/cn.js into verification.html when the file exists on this server.
-// false = browser fetches cn.js over HTTP as before.
-$kb_inline_cn_js = false;
+// Inline /opt/killbot/html/cn.js into the verification page.
+// true = put the script in the page. false = browser fetches /js/cn.js over HTTP.
+$kb_inline_cn_js = true;
 
 // Rewrite /opt/killbot/killbot_revers (shared backend list) on kb_install.sh.
 // true = replace with the installer default list. false = keep the current file.
 $rewrite_killbot_revers_on_install = true;
+
+// true: nginx writes X-Real-IP and X-Forwarded-For from the connecting address
+// and ignores the values sent by the client.
+// false: append the connecting address to X-Forwarded-For. Keep X-Real-IP when
+// the client sent it, otherwise set X-Real-IP from the connecting address.
+$kb_overwrite_forwarded_ip = true;
 EOF
     echo "Created /opt/killbot/settings.php"
 else
@@ -1671,9 +2180,9 @@ fi
 if [ -f /opt/killbot/settings.php ] && ! grep -q 'kb_inline_cn_js' /opt/killbot/settings.php; then
 cat >> /opt/killbot/settings.php <<'EOF'
 
-// Inline /js/cn.js into verification.html when the file exists on this server.
-// false = browser fetches cn.js over HTTP as before.
-$kb_inline_cn_js = false;
+// Inline /opt/killbot/html/cn.js into the verification page.
+// true = put the script in the page. false = browser fetches /js/cn.js over HTTP.
+$kb_inline_cn_js = true;
 EOF
     echo "Added kb_inline_cn_js to /opt/killbot/settings.php"
 fi
@@ -1685,6 +2194,17 @@ cat >> /opt/killbot/settings.php <<'EOF'
 $rewrite_killbot_revers_on_install = true;
 EOF
     echo "Added rewrite_killbot_revers_on_install to /opt/killbot/settings.php"
+fi
+if [ -f /opt/killbot/settings.php ] && ! grep -q 'kb_overwrite_forwarded_ip' /opt/killbot/settings.php; then
+cat >> /opt/killbot/settings.php <<'EOF'
+
+// true: nginx writes X-Real-IP and X-Forwarded-For from the connecting address
+// and ignores the values sent by the client.
+// false: append the connecting address to X-Forwarded-For. Keep X-Real-IP when
+// the client sent it, otherwise set X-Real-IP from the connecting address.
+$kb_overwrite_forwarded_ip = true;
+EOF
+    echo "Added kb_overwrite_forwarded_ip to /opt/killbot/settings.php"
 fi
 chown root:root /opt/killbot/settings.php
 chmod 644 /opt/killbot/settings.php
@@ -1707,10 +2227,7 @@ else
     cat > /opt/killbot/killbot_revers <<'EOC'
 10052024.ru
 r1.kill-bot.ru
-data.killbot.ru
 r3.nl.kill-bot.ru
-r4.us.kill-bot.ru
-r6.sg.kill-bot.net
 EOC
     chmod 644 /opt/killbot/killbot_revers
     echo "Wrote /opt/killbot/killbot_revers with default Killbot backends"
@@ -1767,15 +2284,13 @@ FILE="/opt/killbot/official_allowed_ips.sh"
     fi
 
 FILE="/opt/killbot/html/FakeBot.php"
-if [ ! -f "$FILE" ]; then
-    kb_download "$FILE" "html/FakeBot.html"
-
-    if [ $? -eq 0 ]; then
-        echo "FakeBot page loaded."
-    else
-        echo "Error loading the FakeBot page."
-        exit 1
-    fi
+fakebot_tmp=$(mktemp "${FILE}.XXXXXXXX") || exit 1
+if kb_download "$fakebot_tmp" "html/FakeBot.html" && chmod 0644 "$fakebot_tmp" && mv -fT -- "$fakebot_tmp" "$FILE"; then
+    echo "FakeBot page loaded."
+else
+    rm -f -- "$fakebot_tmp"
+    echo "Error loading the FakeBot page." >&2
+    exit 1
 fi
 
 
@@ -1814,13 +2329,34 @@ FILE="/opt/killbot/f2b/subnet-monitor.sh"
         exit 1
     fi
 
-FILE="/opt/killbot/f2b/unblock_traffic.sh"
-    kb_download "$FILE" "sh/unblock_traffic.sh"
+FILE="/opt/killbot/f2b/scanner-404.sh"
+    kb_download "$FILE" "sh/scanner-404.sh"
 
     if [ $? -eq 0 ]; then
-        echo "unblock_traffic loaded."
+        echo "scanner-404 loaded."
     else
-        echo "Error loading the unblock_traffic.sh"
+        echo "Error loading the scanner-404."
+        exit 1
+    fi
+
+FILE="/opt/killbot/f2b/scanner-probe.sh"
+    kb_download "$FILE" "sh/scanner-probe.sh"
+
+    if [ $? -eq 0 ]; then
+        echo "scanner-probe loaded."
+    else
+        echo "Error loading the scanner-probe."
+        exit 1
+    fi
+
+FILE="/opt/killbot/f2b/unblock_all_countries.sh"
+    kb_download "$FILE" "sh/unblock_all_countries.sh"
+
+    if [ $? -eq 0 ]; then
+        echo "unblock_all_countries loaded."
+        rm -f /opt/killbot/f2b/unblock_traffic.sh
+    else
+        echo "Error loading the unblock_all_countries.sh"
         exit 1
     fi
 
@@ -1855,6 +2391,16 @@ FILE="/opt/killbot/cert_delete.sh"
         exit 1
     fi
 
+FILE="/opt/killbot/clean_up_unused_certs.sh"
+    kb_download "$FILE" "sh/clean_up_unused_certs.sh"
+
+    if [ $? -eq 0 ]; then
+        echo "clean_up_unused_certs loaded."
+    else
+        echo "Error loading the clean_up_unused_certs."
+        exit 1
+    fi
+
 FILE="/opt/killbot/html/access_denied.html"
 if [ ! -f "$FILE" ]; then
     kb_download "$FILE" "html/access_denied.html"
@@ -1863,6 +2409,18 @@ if [ ! -f "$FILE" ]; then
         echo "access_denied loaded."
     else
         echo "Error loading the access_denied.html"
+        exit 1
+    fi
+fi
+
+FILE="/opt/killbot/html/admin_denied.html"
+if [ ! -f "$FILE" ]; then
+    kb_download "$FILE" "html/admin_denied.html"
+
+    if [ $? -eq 0 ]; then
+        echo "admin_denied loaded."
+    else
+        echo "Error loading the admin_denied.html"
         exit 1
     fi
 fi
@@ -1889,8 +2447,10 @@ FILE="/var/www/html/le_receive_cert.php"
         exit 1
     fi
 
-sudo chown www-data:www-data /var/www/html/le_receive_cert.php
+sudo chown root:root /var/www/html/le_receive_cert.php
 sudo chmod 644 /var/www/html/le_receive_cert.php
+kb_ssl_writable_for_receive
+kb_lock_web_tree
 
 FILE="/opt/killbot/check_killbot_reverse_proxy.sh"
     kb_download "$FILE" "sh/check_killbot_reverse_proxy.sh"
@@ -1962,24 +2522,6 @@ FILE="/opt/killbot/dns_provider_hint.sh"
         exit 1
     fi
 
-FILE="/opt/killbot/backup_send.sh"
-    kb_download "$FILE" "sh/backup_send.sh"
-    if [ $? -eq 0 ]; then
-        echo "The backup_send.sh has been successfully loaded."
-    else
-        echo "Error loading the backup_send.sh."
-        exit 1
-    fi
-
-FILE="/opt/killbot/backup_restore.sh"
-    kb_download "$FILE" "sh/backup_restore.sh"
-    if [ $? -eq 0 ]; then
-        echo "The backup_restore.sh has been successfully loaded."
-    else
-        echo "Error loading the backup_restore.sh."
-        exit 1
-    fi
-
 echo "Setting permissions on KillBot scripts..."
 for f in \
     /opt/killbot/check_killbot_reverse_proxy.sh \
@@ -1988,15 +2530,15 @@ for f in \
     /opt/killbot/update-symmetric-ip.sh \
     /opt/killbot/check_host_curl.sh \
     /opt/killbot/read_apache_log.sh \
-    /opt/killbot/backup_send.sh \
-    /opt/killbot/backup_restore.sh \
     /opt/killbot/f2b/subnet-monitor.sh \
+    /opt/killbot/f2b/scanner-404.sh \
+    /opt/killbot/f2b/scanner-probe.sh \
     /opt/killbot/UpdateAll.sh \
     /opt/killbot/official_allowed_ips.sh \
     /opt/killbot/cert_delete.sh \
     /opt/killbot/f2b/block_all_countries_except.sh \
     /opt/killbot/f2b/check_apache_and_block.sh \
-    /opt/killbot/f2b/unblock_traffic.sh
+    /opt/killbot/f2b/unblock_all_countries.sh
 do
     if [ -e "$f" ]; then
         sudo chmod +x "$f" || true
@@ -2018,6 +2560,7 @@ for f in \
     /opt/killbot/html/BlockBot.html \
     /opt/killbot/html/Expired.html \
     /opt/killbot/html/verification.php \
+    /opt/killbot/html/cn.js \
     /opt/killbot/html/verification_options.php \
     /opt/killbot/html/verification_options_example.php
 do
@@ -2048,6 +2591,12 @@ while (($line = fgets($stdin)) !== false) {
 fclose($stdin);
 KB_EQUAL_EOF
 chmod +x /opt/killbot/kbEqual.php
+
+# Shared with solver PHP when both services run on this host.
+sudo tee /etc/tmpfiles.d/killbot-rdns.conf >/dev/null <<'KB_RDNS_TMPFILES'
+d /run/killbot/rdns 0750 www-data www-data -
+KB_RDNS_TMPFILES
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/killbot-rdns.conf
 
 # Package paths need shell expansion. Quote the rest so $(...) in comments
 # is not executed as command substitution.
@@ -2082,11 +2631,13 @@ local function sh_quote(s)
     return "'" .. string.gsub(s, "'", "'\\''") .. "'"
 end
 
-local function run_php_cli(script, xff, ip, ua, host)
+local function run_php_cli(script, xff, ip, ua, host, uri, referer)
     local cmd = "KB_CLI_XFF=" .. sh_quote(xff) ..
         " KB_CLI_IP=" .. sh_quote(ip) ..
         " KB_CLI_UA=" .. sh_quote(ua) ..
         " KB_CLI_HOST=" .. sh_quote(host) ..
+        " KB_CLI_URI=" .. sh_quote(uri or "") ..
+        " KB_CLI_REFERER=" .. sh_quote(referer or "") ..
         " php " .. sh_quote(script)
     local handle = io.popen(cmd)
     if not handle then
@@ -2241,6 +2792,54 @@ function get_hostname_ips(hostname)
     end
 
     return ips
+end
+
+local ptr_cache_dir = "/run/killbot/rdns/"
+
+local function cached_reverse_dns(ip)
+    if #ip > 15 or not ip:match("^%d+%.%d+%.%d+%.%d+$") then
+        return ""
+    end
+
+    local path = ptr_cache_dir .. ip .. ".ptr"
+    local cached = io.open(path, "r")
+    if cached then
+        local record = cached:read(280) or ""
+        cached:close()
+        local expiry, hostname = record:match("^(%d+)\n([%w.%-]*)\n$")
+        if expiry and tonumber(expiry) > os.time() then
+            return hostname
+        end
+    end
+
+    local hostname = ""
+    local handle = io.popen("LC_ALL=C host " .. sh_quote(ip) .. " 2>/dev/null")
+    if handle then
+        local result = handle:read("*a") or ""
+        handle:close()
+        hostname = result:match("domain name pointer ([^%s]+)%.") or ""
+    end
+
+    if #hostname > 253 or hostname:find("[^%w.%-]") then
+        hostname = ""
+    end
+
+    -- Reserve a unique name and publish only complete records on the same filesystem.
+    local reserved, temp_name = pcall(os.tmpname)
+    if reserved then
+        local temp_path = ptr_cache_dir .. "." .. temp_name:match("[^/]+$") .. ".tmp"
+        local file = io.open(temp_path, "w")
+        if file then
+            local expiry = os.time() + (hostname == "" and 120 or 300)
+            local written = file:write(string.format("%d\n%s\n", expiry, hostname))
+            local closed = file:close()
+            if not written or not closed or not os.rename(temp_path, path) then
+                os.remove(temp_path)
+            end
+        end
+        os.remove(temp_name)
+    end
+    return hostname
 end
 
 function check_hostname(hostname, user_agent, client_ip)
@@ -2404,9 +3003,147 @@ local function is_ip_in_allowed_url(ip, host)
     return false
 end
 
+local function log_escape(value)
+    value = tostring(value or "")
+    value = value:gsub("[\r\n]", " ")
+    value = value:gsub("\\", "\\\\")
+    value = value:gsub('"', '\\"')
+    return value
+end
+
+local function is_clean_page(uri)
+    local path = tostring(uri or "/")
+    local cut = path:find("?", 1, true)
+    if cut then
+        path = path:sub(1, cut - 1)
+    end
+    if path == "" or path == "/" then
+        return true
+    end
+    local base = path:match("([^/]+)$") or ""
+    if base == "" or not base:find(".", 1, true) then
+        return true
+    end
+    local ext = base:match("%.([^.]+)$")
+    if not ext or ext == "" then
+        return true
+    end
+    ext = ext:lower()
+    return ext == "html" or ext == "htm" or ext == "php" or ext == "phtml" or ext == "asp" or ext == "aspx" or ext == "jsp"
+end
+
+local function apache_stamp()
+    local months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+    local t = os.date("*t")
+    local zone = os.date("%z")
+    if not zone or zone == "" then
+        zone = "+0000"
+    end
+    return string.format("[%02d/%s/%04d:%02d:%02d:%02d %s]", t.day, months[t.month] or "Jan", t.year, t.hour, t.min, t.sec, zone)
+end
+
+local function cookie_get(r, name)
+    local cookie = ""
+    if r.headers_in then
+        cookie = r.headers_in["Cookie"] or ""
+    end
+    local value = cookie:match(name .. "=([^;]*)")
+    if not value or value == "" then
+        return "-"
+    end
+    value = value:gsub("[\r\n\"]", "")
+    if #value > 200 then
+        value = value:sub(1, 200)
+    end
+    return value
+end
+
+local function access_line(r, tail)
+    local ip = ""
+    if r.subprocess_env then
+        ip = r.subprocess_env["REAL_REMOTE_ADDR"] or ""
+    end
+    if ip == "" and r.useragent_ip then
+        ip = r.useragent_ip
+    end
+    if ip == "" then
+        ip = "-"
+    end
+    local method = r.method or "GET"
+    local uri = r.unparsed_uri or r.uri or "/"
+    local proto = r.protocol or "HTTP/1.1"
+    local referer = "-"
+    local ua = "-"
+    if r.headers_in then
+        referer = r.headers_in["Referer"] or "-"
+        ua = r.headers_in["User-Agent"] or "-"
+    end
+    if referer == "" then
+        referer = "-"
+    end
+    if ua == "" then
+        ua = "-"
+    end
+    return ip .. " - - " .. apache_stamp()
+        .. ' "' .. log_escape(method .. " " .. uri .. " " .. proto) .. '" - - "'
+        .. log_escape(referer) .. '" "' .. log_escape(ua) .. '" ' .. tail
+end
+
+local function append_access_log(path, line)
+    local f = io.open(path, "a")
+    if not f then
+        return
+    end
+    f:write(line .. "\n")
+    f:close()
+end
+
+local function should_log_visit(r)
+    local uri = r.uri or "/"
+    if uri == "/verification.php" or uri == "/FakeBot.php" or uri == "/access_denied.html" or uri == "/admin_denied.html" or uri == "/too_many_requests.html" then
+        return false
+    end
+    return is_clean_page(uri)
+end
+
+local function log_verified(r)
+    if not should_log_visit(r) then
+        return
+    end
+    local tail = "kbRes=" .. cookie_get(r, "kbRes")
+        .. " kbUserID=" .. cookie_get(r, "kbUserID")
+        .. " kbSession=" .. cookie_get(r, "kbSession")
+        .. " kbCheck=" .. cookie_get(r, "kbCheck")
+    append_access_log("/var/log/apache2/kb_domain.verified.access.log", access_line(r, tail))
+end
+
+local function log_passed(r, reason)
+    if not should_log_visit(r) then
+        return
+    end
+    append_access_log("/var/log/apache2/kb_domain.passed.access.log", access_line(r, reason))
+end
+
 function handle(r)
+    -- kb_waf_first
+    do
+        local waf_chunk = loadfile("/opt/killbot/lua/kb_domain-waf.lua")
+        if waf_chunk then
+            local loaded = pcall(waf_chunk)
+            if loaded and type(waf_access) == "function" then
+                local ran, waf_result = pcall(waf_access, r)
+                if ran and waf_result ~= nil and waf_result ~= apache2.OK and waf_result ~= apache2.DECLINED then
+                    return waf_result
+                end
+            end
+        end
+    end
+
     local user_agent = r.headers_in["User-Agent"] or ""
     local remote_addr = r.subprocess_env["REAL_REMOTE_ADDR"] or ""
+    if remote_addr == "" then
+        remote_addr = r.useragent_ip or ""
+    end
     local kb_session = r.subprocess_env["KBSESSION"] or ""
     local http_host = r.headers_in["Host"] or ""
     local http_host2 = ""
@@ -2436,6 +3173,7 @@ function handle(r)
     end
 
     if is_ip_in_allowed_url(remote_addr, http_host) then
+        log_passed(r, "ip_official_whitelist")
         return apache2.DECLINED
     end
 
@@ -2508,46 +3246,46 @@ end
         return apache2.DECLINED
     end
 
+    if r.uri == "/admin_denied.html" then
+        return apache2.DECLINED
+    end
+
     if r.uri == "/too_many_requests.html" then
         return apache2.DECLINED
     end
 
     if ip_allowed(remote_addr_org) then
         log_message("ip:"  .. remote_addr_org .. " ip_allowed: " .. remote_addr_org .. " DECLINED",http_host)
+        log_passed(r, "ip_whitelisted")
         return apache2.DECLINED
     end
 
     if path_allowed(r.unparsed_uri) then
         log_message("ip:"  .. remote_addr_org .. " path_allowed: " .. r.unparsed_uri .. " DECLINED",http_host)
+        log_passed(r, "path_whitelisted")
         return apache2.DECLINED
     end
 
-    local hostname = ""
-    if remote_addr_org:match("^%d+%.%d+%.%d+%.%d+$") then
-        local handle = io.popen("host " .. sh_quote(remote_addr_org))
-        if handle then
-            local result = handle:read("*a")
-            handle:close()
-            if result then
-                hostname = string.match(result, "domain name pointer ([^%s]+)%.") or ""
-            end
-        end
-    end
-
+    local hostname = cached_reverse_dns(remote_addr_org)
     local is_real_bot = check_hostname(hostname, user_agent, remote_addr_org)
     
     if is_real_bot == "bot_false" then
-        local result = run_php_cli("/opt/killbot/html/verification.php", x_forwarded_for, remote_addr_org, user_agent, http_host)
+        local result = run_php_cli("/opt/killbot/html/FakeBot.php", x_forwarded_for, remote_addr_org, user_agent, http_host, r.unparsed_uri or r.uri or "/", (r.headers_in and r.headers_in["Referer"]) or "")
         r.content_type = "text/html"
         r:puts(result)
 
-        log_message("ip:"  .. remote_addr_org .. " fake bot UA without matching rDNS: " .. user_agent .. " VP showed DONE",http_host)
+        log_message("ip:"  .. remote_addr_org .. " fake bot UA without matching rDNS: " .. user_agent .. " fake bot page showed DONE",http_host)
 
         return apache2.DONE
     end
 
     if agent_allowed(user_agent) then
         log_message("ip:"  .. remote_addr_org .. " trusted user agent detected : " .. user_agent .. " DECLINED",http_host)
+        if is_real_bot == "bot_true" then
+            log_passed(r, "dns_resolve_success")
+        else
+            log_passed(r, "ua_whitelisted")
+        end
         return apache2.DECLINED
     end
 
@@ -2565,7 +3303,7 @@ end
 --          r.content_type = "text/html"
 --          r:sendfile(r.filename)
 
-            local result = run_php_cli("/opt/killbot/html/verification.php", x_forwarded_for, remote_addr_org, user_agent, http_host)
+            local result = run_php_cli("/opt/killbot/html/verification.php", x_forwarded_for, remote_addr_org, user_agent, http_host, r.unparsed_uri or r.uri or "/", (r.headers_in and r.headers_in["Referer"]) or "")
             r.content_type = "text/html"
             r:puts(result)
 
@@ -2586,7 +3324,6 @@ end
 --    r.headers_out["X-Debug-Remote-Addr-2"] = remote_addr
 
     local line = table.concat({kb_lua_script}, "")
---    local line2 = table.concat({kb2_lua_script}, "")
 
     local expected_hash = r.subprocess_env["KBCHECK"] or "123"
     local computed_hash = ""
@@ -2603,6 +3340,7 @@ end
     if computed_hash == expected_hash then
         r.subprocess_env["KBCHECK_MUST_BE"] = "true"
         log_message("ip:"  .. remote_addr_org .. " cached computed_hash == expected_hash: '" .. computed_hash .. "' DECLINED",http_host)
+        log_verified(r)
         return apache2.DECLINED
     end
 
@@ -2616,6 +3354,7 @@ end
     if computed_hash == expected_hash then
         r.subprocess_env["KBCHECK_MUST_BE"] = "true"
         log_message("ip:"  .. remote_addr_org .. " computed computed_hash == expected_hash: " .. computed_hash .. " DECLINED",http_host)
+        log_verified(r)
         return apache2.DECLINED
     else
 --        if line2 then computed_hash = modifyMd5(line2) end
@@ -2623,9 +3362,10 @@ end
         if computed_hash == expected_hash then
             r.subprocess_env["KBCHECK_MUST_BE"] = "true"
             log_message("ip:"  .. remote_addr_org .. " computed computed_hash == expected_hash: " .. computed_hash .. " DECLINED",http_host)
+            log_verified(r)
             return apache2.DECLINED
         else    
-            local result = run_php_cli("/opt/killbot/html/verification.php", x_forwarded_for, remote_addr_org, user_agent, http_host)
+            local result = run_php_cli("/opt/killbot/html/verification.php", x_forwarded_for, remote_addr_org, user_agent, http_host, r.unparsed_uri or r.uri or "/", (r.headers_in and r.headers_in["Referer"]) or "")
             r.content_type = "text/html"
             r:puts(result)
 
@@ -2832,6 +3572,27 @@ if [ -f /etc/nginx/snippets/killbot.conf ]; then
     KB_SOLVER_SNIPPET="    include /etc/nginx/snippets/killbot.conf;"
 fi
 
+kb_overwrite_forwarded_ip=1
+if [ -f /opt/killbot/settings.php ]; then
+    kb_fwd="\$(php -d display_errors=0 -r 'include "/opt/killbot/settings.php"; if (!isset(\$kb_overwrite_forwarded_ip)) { echo "1"; } else { echo empty(\$kb_overwrite_forwarded_ip) ? "0" : "1"; }' 2>/dev/null || echo 1)"
+    kb_fwd="\${kb_fwd//\$'\r'/}"
+    kb_fwd="\${kb_fwd##*\$'\n'}"
+    if [ "\$kb_fwd" = "0" ]; then
+        kb_overwrite_forwarded_ip=0
+    fi
+fi
+if [ "\$kb_overwrite_forwarded_ip" = "1" ]; then
+    KB_NGINX_IP_HEADERS='        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;'
+else
+    KB_NGINX_IP_HEADERS='        set \$kb_x_real_ip \$http_x_real_ip;
+        if (\$kb_x_real_ip = "") {
+            set \$kb_x_real_ip \$remote_addr;
+        }
+        proxy_set_header X-Real-IP \$kb_x_real_ip;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;'
+fi
+
 nginXConfigFile="/etc/nginx/sites-available/\$domain.conf"
 
 nginXconfigContent="server {
@@ -2847,6 +3608,8 @@ server {
     server_name \$domain www.\$domain *.\$domain;
 
     include /etc/nginx/conf.d/killbot-too-many-requests.inc;
+    include /etc/nginx/snippets/sql-injection.conf;
+    include /etc/nginx/snippets/block-hidden-files.conf;
 \$KB_SOLVER_SNIPPET
 
     ssl_certificate ***SSLCertificateFile***;
@@ -2944,8 +3707,7 @@ nginXconfigContent+="proxy_http_version 1.1;
 
         proxy_pass https://127.0.0.1:8443;
         proxy_set_header Host \\\$host;
-        #proxy_set_header X-Real-IP \\\$remote_addr;
-        proxy_set_header X-Forwarded-For \\\$proxy_add_x_forwarded_for;
+\${KB_NGINX_IP_HEADERS}
         #proxy_set_header X-Forwarded-Proto \\\$scheme;
         #proxy_set_header X-Forwarded-Host \\\$host;
         #proxy_set_header X-Forwarded-Port \\\$server_port;
@@ -3024,6 +3786,14 @@ configContent="<VirtualHost 127.0.0.1:8443>
         Require all denied
     </Directory>
 
+    Alias /admin_denied.html /opt/killbot/html/admin_denied.html
+    <Directory /opt/killbot/html>
+        <Files 'admin_denied.html'>
+            Require all granted
+        </Files>
+        Require all denied
+    </Directory>
+
     Alias /too_many_requests.html /opt/killbot/html/too_many_requests.html
     <Directory /opt/killbot/html>
         <Files 'too_many_requests.html'>
@@ -3037,6 +3807,13 @@ configContent="<VirtualHost 127.0.0.1:8443>
         AllowOverride None
         Require all granted
     </Directory>
+
+    # /js/cn.js is PHP that prints JavaScript.
+    Alias /js/cn.js /var/www/html/solver/js/cn.js
+    <Location \"/js/cn.js\">
+        SetHandler application/x-httpd-php
+        Require all granted
+    </Location>
 
 #    RewriteCond %{REQUEST_URI} ^/verification\.php [NC]
 #    RewriteCond %{REQUEST_METHOD} POST
@@ -3076,8 +3853,13 @@ configContent+="
         ProxyPass /access_denied.html !
         ProxyPass /opt/killbot/html/access_denied.html !
 
+        ProxyPass /admin_denied.html !
+        ProxyPass /opt/killbot/html/admin_denied.html !
+
         ProxyPass /too_many_requests.html !
         ProxyPass /opt/killbot/html/too_many_requests.html !
+
+        ProxyPass /js/cn.js !
 
         ProxyPass /.well-known !
         ProxyPass /var/www/html/.well-known !
@@ -3193,6 +3975,27 @@ if [[ -f /opt/killbot/load_nginx_custom_conf.sh ]]; then
 fi
 : "\${KB_proxy_ssl_verify:=off}"
 
+kb_overwrite_forwarded_ip=1
+if [ -f /opt/killbot/settings.php ]; then
+    kb_fwd="\$(php -d display_errors=0 -r 'include "/opt/killbot/settings.php"; if (!isset(\$kb_overwrite_forwarded_ip)) { echo "1"; } else { echo empty(\$kb_overwrite_forwarded_ip) ? "0" : "1"; }' 2>/dev/null || echo 1)"
+    kb_fwd="\${kb_fwd//\$'\r'/}"
+    kb_fwd="\${kb_fwd##*\$'\n'}"
+    if [ "\$kb_fwd" = "0" ]; then
+        kb_overwrite_forwarded_ip=0
+    fi
+fi
+if [ "\$kb_overwrite_forwarded_ip" = "1" ]; then
+    KB_NGINX_IP_HEADERS='        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$remote_addr;'
+else
+    KB_NGINX_IP_HEADERS='        set \$kb_x_real_ip \$http_x_real_ip;
+        if (\$kb_x_real_ip = "") {
+            set \$kb_x_real_ip \$remote_addr;
+        }
+        proxy_set_header X-Real-IP \$kb_x_real_ip;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;'
+fi
+
 KB_SOLVER_SNIPPET=""
 if [ -f /etc/nginx/snippets/killbot.conf ]; then
     KB_SOLVER_SNIPPET="    include /etc/nginx/snippets/killbot.conf;"
@@ -3206,6 +4009,8 @@ server {
     server_name \$domain www.\$domain *.\$domain;
 
     include /etc/nginx/conf.d/killbot-too-many-requests.inc;
+    include /etc/nginx/snippets/sql-injection.conf;
+    include /etc/nginx/snippets/block-hidden-files.conf;
 \$KB_SOLVER_SNIPPET
 
     if (\\\$server_protocol = 'HTTP/1.3') {
@@ -3247,8 +4052,7 @@ server {
 
         proxy_pass https://127.0.0.1:8443;
         proxy_set_header Host \\\$host;
-        #proxy_set_header X-Real-IP \\\$remote_addr;
-        proxy_set_header X-Forwarded-For \\\$proxy_add_x_forwarded_for;
+\${KB_NGINX_IP_HEADERS}
         #proxy_set_header X-Forwarded-Proto \\\$scheme;
         #proxy_set_header X-Forwarded-Host \\\$host;
         #proxy_set_header X-Forwarded-Port \\\$server_port;
@@ -3422,6 +4226,14 @@ configContent="<VirtualHost 127.0.0.1:8443>
         Require all denied
     </Directory>
 
+    Alias /admin_denied.html /opt/killbot/html/admin_denied.html
+    <Directory /opt/killbot/html>
+        <Files "admin_denied.html">
+            Require all granted
+        </Files>
+        Require all denied
+    </Directory>
+
     Alias /too_many_requests.html /opt/killbot/html/too_many_requests.html
     <Directory /opt/killbot/html>
         <Files "too_many_requests.html">
@@ -3436,6 +4248,13 @@ configContent="<VirtualHost 127.0.0.1:8443>
         AllowOverride None
         Require all granted
     </Directory>
+
+    # /js/cn.js is PHP that prints JavaScript.
+    Alias /js/cn.js /var/www/html/solver/js/cn.js
+    <Location "/js/cn.js">
+        SetHandler application/x-httpd-php
+        Require all granted
+    </Location>
 
     #Define PROXY_ENABLE
 
@@ -3458,8 +4277,13 @@ configContent+="
         ProxyPass /access_denied.html !
         ProxyPass /opt/killbot/html/access_denied.html !
 
+        ProxyPass /admin_denied.html !
+        ProxyPass /opt/killbot/html/admin_denied.html !
+
         ProxyPass /too_many_requests.html !
         ProxyPass /opt/killbot/html/too_many_requests.html !
+
+        ProxyPass /js/cn.js !
        
         # set X-Real-IP if not exist
         RequestHeader setIfEmpty X-Real-IP "%{REAL_REMOTE_ADDR}e"
@@ -3515,7 +4339,7 @@ KILLBOT_CERT_DELETE_SCRIPT="/opt/killbot/cert_delete.sh"
 SETTINGS_DIR="/opt/killbot/settings"
 KB_ENC_MOUNT_SCRIPT="/opt/killbot/install/kb_enc_mount_to_html_ram.sh"
 KB_HEALTH_CHECK_SCRIPT="/opt/killbot/server_health_check.sh"
-KB_HEALTH_STATUS_FILE="/var/www/html/data.killbot.ru/index.html"
+KB_HEALTH_STATUS_FILE="/var/www/html/solver/index.html"
 # Prefix for nginx reverse-proxy configs (loaded before *.domain)
 REVERSE_PROXY_NGINX_PREFIX="000-"
 
@@ -3631,7 +4455,9 @@ cert_del() {
         exit 1
     fi
 
-    "\$KILLBOT_CERT_DELETE_SCRIPT" "\$domain"
+    check_apache_config
+
+    "\$KILLBOT_CERT_DELETE_SCRIPT" "\$domain" || exit 1
     echo "Certificate deleted for domain \$domain."
 }
 
@@ -3961,6 +4787,16 @@ ensure_html_decrypted() {
             return 1
         fi
     fi
+    # 755: www-data can search and read. No write bit, so it cannot create files.
+    # The gocryptfs root is often 0700 until this chmod runs on the mount.
+    if [ -d /var/www/html ]; then
+        chown root:root /var/www/html
+        chmod 755 /var/www/html
+    fi
+    if [ -d /dev/shm/enc_plain ]; then
+        chown root:root /dev/shm/enc_plain
+        chmod 755 /dev/shm/enc_plain
+    fi
     return 0
 }
 
@@ -3968,15 +4804,47 @@ check_solver_health() {
     if [ ! -f "\$KB_HEALTH_CHECK_SCRIPT" ]; then
         return 0
     fi
+    local domain_line domain_value
+    domain_line=\$(grep -E '^GET_PHP_DOMAIN=' "\$KB_HEALTH_CHECK_SCRIPT" | head -n 1)
+    domain_value=\$(printf '%s' "\$domain_line" | sed -n 's/^GET_PHP_DOMAIN="\([^"]*\)".*/\1/p')
+    if [ -z "\${domain_value//[[:space:]]/}" ]; then
+        echo "Error: GET_PHP_DOMAIN is empty in \$KB_HEALTH_CHECK_SCRIPT"
+        return 1
+    fi
+    if [ ! -d /var/www/html/solver ]; then
+        return 0
+    fi
     if [ ! -f "\$KB_HEALTH_STATUS_FILE" ]; then
         echo "Error: solver health status missing (\$KB_HEALTH_STATUS_FILE)."
         return 1
     fi
-    local body
+    local body attempt
     body=\$(tr -d '\\r\\n' < "\$KB_HEALTH_STATUS_FILE" 2>/dev/null || true)
     if [ "\$body" = "ok1." ]; then
-        echo "Solver health (data.killbot.ru/index.html): ok1."
+        echo "Solver health (/var/www/html/solver/index.html): ok1."
         return 0
+    fi
+    # The minute cron can write "apache: not running" while apache2 is restarting.
+    # systemctl is already active again by the time this check runs, so wait and
+    # refresh the file instead of failing on that stale line.
+    if systemctl is-active --quiet apache2; then
+        echo "Apache is up. Waiting for the solver health file to update..."
+        for attempt in 1 2 3 4 5; do
+            sleep 3
+            body=\$(tr -d '\\r\\n' < "\$KB_HEALTH_STATUS_FILE" 2>/dev/null || true)
+            if [ "\$body" = "ok1." ]; then
+                echo "Solver health (/var/www/html/solver/index.html): ok1."
+                return 0
+            fi
+        done
+        if [ -x "\$KB_HEALTH_CHECK_SCRIPT" ]; then
+            "\$KB_HEALTH_CHECK_SCRIPT" >/dev/null 2>&1 || true
+            body=\$(tr -d '\\r\\n' < "\$KB_HEALTH_STATUS_FILE" 2>/dev/null || true)
+            if [ "\$body" = "ok1." ]; then
+                echo "Solver health (/var/www/html/solver/index.html): ok1."
+                return 0
+            fi
+        fi
     fi
     echo "Error: solver health check failed:"
     echo "\$body"
@@ -3987,7 +4855,7 @@ status() {
     check_internet
 
     local failed=0
-    local f apache_out nginx_out http_code server_ip php_ver php_ok skip_html_files=0
+    local f apache_out nginx_out http_code server_ip php_ver php_ok nginx_ver nginx_ok skip_html_files=0
 
     php_ver=\$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION.".".PHP_RELEASE_VERSION;' 2>/dev/null || true)
     php_ok=0
@@ -4001,6 +4869,18 @@ status() {
         echo "PHP \$php_ver is patched for PHP2Shell (CVE-2026-109618, CVE-2026-109619)."
     else
         echo "ERROR: PHP \${php_ver:-not installed} is vulnerable to PHP2Shell. Need 8.2.35+, 8.3.36+, 8.4.27+, or 8.5.12+. PHP 8.1 is not supported. Run: sudo /opt/killbot/UpdateAll.sh" >&2
+        failed=1
+    fi
+
+    nginx_ver=\$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+    nginx_ok=0
+    if [ -n "\$nginx_ver" ] && dpkg --compare-versions "\$nginx_ver" ge 1.30.7; then
+        nginx_ok=1
+    fi
+    if [ "\$nginx_ok" -eq 1 ]; then
+        echo "nginx \$nginx_ver is patched (HTTP/2 memory corruption, HTTP/2 use-after-free, SSL body loop; CVE-2026-123007, CVE-2026-123633, CVE-2026-118899)."
+    else
+        echo "ERROR: nginx \${nginx_ver:-not installed} is not patched. Need 1.30.7 or newer. Run: sudo /opt/killbot/UpdateAll.sh" >&2
         failed=1
     fi
 
@@ -4215,31 +5095,34 @@ fi
 cat > /opt/killbot/install.sh <<EOF
 #!/bin/bash
 
-require_kb_status() {
-    if [[ "\${KB_STATUS_CHECKED:-0}" == "1" ]]; then
-        return 0
-    fi
-    local kb_bin=""
-    if command -v kb >/dev/null 2>&1; then
-        kb_bin="\$(command -v kb)"
-    elif [[ -x /usr/local/bin/kb ]]; then
-        kb_bin="/usr/local/bin/kb"
-    elif [[ -x /etc/init.d/kb ]]; then
-        kb_bin="/etc/init.d/kb"
+require_web_syntax() {
+    local apache_out nginx_out
+
+    echo "Checking Apache and Nginx syntax..."
+    apache_out=\$(apache2ctl configtest 2>&1) || true
+    if echo "\$apache_out" | grep -q "Syntax OK"; then
+        echo "Apache configuration is correct."
     else
-        echo "ERROR: kb is not installed; aborting install.sh" >&2
+        echo "ERROR: Apache configuration is invalid:" >&2
+        echo "\$apache_out" >&2
         exit 1
     fi
-    echo "Checking kb status..."
-    if ! "\$kb_bin" status; then
-        echo "ERROR: kb status failed; aborting install.sh" >&2
+
+    nginx_out=\$(nginx -t 2>&1) || true
+    if echo "\$nginx_out" | grep -q "test is successful"; then
+        echo "Nginx configuration is correct."
+    else
+        echo "ERROR: Nginx configuration is invalid:" >&2
+        echo "\$nginx_out" >&2
         exit 1
     fi
+
+    # Child scripts (setup_killbot_reverse_proxy.sh) skip the slow "kb status" wait.
     KB_STATUS_CHECKED=1
     export KB_STATUS_CHECKED
 }
 
-require_kb_status
+require_web_syntax
 
 sudo a2enmod setenvif >/dev/null 2>&1 || true
 sudo tee /etc/apache2/conf-available/killbot-logformat.conf > /dev/null <<'KBLOGFMT'
@@ -4273,6 +5156,9 @@ declare cdn_domain=""
 declare cdn_paths=""
 declare cdn_static=""
 declare https="https"
+declare cv_b64=""
+declare admin_mode=""
+declare admin_b64=""
 
 DNS_SERVERS=("77.88.8.8" "8.8.8.8")  # yandex, Google
 RANDOM_INDEX=\$(( \${#DNS_SERVERS[@]} > 0 ? RANDOM % \${#DNS_SERVERS[@]} : 0 ))
@@ -4383,6 +5269,13 @@ kb_install_valid_https() {
     [ "\$1" = "http" ] || [ "\$1" = "https" ]
 }
 
+kb_install_valid_cv() {
+    local c="\$1"
+    [ -z "\$c" ] && return 0
+    [ "\${#c}" -gt 8192 ] && return 1
+    [[ "\$c" =~ ^[A-Za-z0-9+/=]+\$ ]]
+}
+
 kb_install_valid_cdns() {
     [ "\$1" = "0" ] || [ "\$1" = "1" ] || [ "\$1" = "2" ]
 }
@@ -4402,6 +5295,7 @@ kb_install_valid_cdn() {
 
 kb_install_valid_path_item() {
     local p="\$1"
+    local path q
     [ -z "\$p" ] && return 1
     [ "\${#p}" -gt 256 ] && return 1
     case "\$p" in
@@ -4412,7 +5306,15 @@ kb_install_valid_path_item() {
         p="\${p%\$}"
         [ -z "\$p" ] && return 1
     fi
-    [[ "\$p" =~ ^/[A-Za-z0-9._/-]*\$ ]]
+    path="\$p"
+    # /index.php?route=check/simple or several pairs joined by &.
+    if [[ "\$p" == *\?* ]]; then
+        path="\${p%%\?*}"
+        q="\${p#*\?}"
+        [[ "\$q" == *\?* ]] && return 1
+        [[ "\$q" =~ ^[A-Za-z0-9._%-]+=[A-Za-z0-9._%/+-]*(&[A-Za-z0-9._%-]+=[A-Za-z0-9._%/+-]*)*\$ ]] || return 1
+    fi
+    [[ "\$path" =~ ^/[A-Za-z0-9._/-]*\$ ]]
 }
 
 kb_install_valid_csv() {
@@ -4426,6 +5328,8 @@ kb_install_valid_csv() {
     esac
     local IFS=','
     for item in \$list; do
+        item="\${item#"\${item%%[![:space:]]*}"}"
+        item="\${item%"\${item##*[![:space:]]}"}"
         [ -z "\$item" ] && return 1
         case "\$kind" in
             ip)
@@ -4443,6 +5347,45 @@ kb_install_valid_csv() {
         esac
     done
     return 0
+}
+
+kb_ensure_waf_lua() {
+    local d="\$1"
+    local f="/opt/killbot/lua/\${d}-waf.lua"
+    local b64
+    [[ -f "\$f" ]] && return 0
+    b64=\$(php -r 'echo base64_encode(json_encode(array("waf_on"=>0,"admin"=>array("enable"=>0,"paths"=>array(),"user_ids"=>array(),"ips"=>array()))));')
+    /opt/killbot/sh/waf_http_data.sh "\$d" "\$b64"
+}
+
+kb_apply_admin_apache() {
+    local d="\${domain#www.}"
+    local rc=0
+    if ! kb_install_valid_domain "\$d"; then
+        echo "Invalid domain." >&2
+        return 1
+    fi
+    kb_ensure_waf_lua "\$d" || return 1
+    if [[ -n "\$admin_b64" ]]; then
+        if [[ "\${#admin_b64}" -gt 1048576 ]] || [[ ! "\$admin_b64" =~ ^[A-Za-z0-9+/=]+\$ ]]; then
+            echo "ERROR: bad admin data" >&2
+            return 1
+        fi
+        /opt/killbot/sh/waf_http_data.sh "\$d" "\$admin_b64" || rc=\$?
+        if [[ "\$rc" -ne 0 ]]; then
+            echo "ERROR: waf lua write failed" >&2
+            return 1
+        fi
+    fi
+    if [[ -z "\$admin_mode" ]]; then
+        echo "Success"
+        return 0
+    fi
+    if [[ "\$admin_mode" != "0" && "\$admin_mode" != "1" ]]; then
+        echo "Invalid -admin value." >&2
+        return 1
+    fi
+    /opt/killbot/sh/waf_http_admin.sh "\$d" "\$admin_mode"
 }
 
 while [[ "\$#" -gt 0 ]]; do
@@ -4480,12 +5423,25 @@ while [[ "\$#" -gt 0 ]]; do
             le="\$2"; shift 2;;
         -www)
             www="\$2"; shift 2;;
+        -cv)
+            cv_b64="\$2"; shift 2;;
+        -admin)
+            admin_mode="\$2"; shift 2;;
+        -admindata)
+            admin_b64="\$2"; shift 2;;
         *)
             trimmed="\$(echo -n "\$1" | xargs)"
             [[ -n "\$trimmed" ]] && { echo "Unknown arg: '\$1'"; exit 1; } || shift 1
             ;;
     esac
 done
+
+if [[ -n "\$admin_mode" || -n "\$admin_b64" ]]; then
+    if [[ -z "\$email" && -z "\$token" && -z "\$backend_ip" ]]; then
+        kb_apply_admin_apache
+        exit \$?
+    fi
+fi
 
 if [[ -z "\$email" && -z "\$token" ]]; then
     echo "Error: argument email (-e) or token (-t) is required" >&2
@@ -4554,6 +5510,10 @@ if ! kb_install_valid_csv "\$wlpath" path; then
     echo "Invalid -wlpath value." >&2
     exit 1
 fi
+if ! kb_install_valid_cv "\$cv_b64"; then
+    echo "Invalid -cv value." >&2
+    exit 1
+fi
 
 echo "\$(date '+%F %T') install.sh pid=\$\$ ppid=\$PPID parent=[\$(ps -o args= -p \$PPID 2>/dev/null)] argv=[\$*]" >> /var/log/killbot/install_debug.log
 
@@ -4568,6 +5528,13 @@ fi
 
 domain_without_www=\${domain#www.}
 domain_with_www="www.\$domain_without_www"
+
+# kb.php saves official_allowed_ip_urls.txt and dns_bots_allowed.txt as www-data.
+mkdir -p /opt/killbot/settings "/opt/killbot/settings/\${domain_without_www}"
+chown www-data:www-data /opt/killbot/settings
+chmod 775 /opt/killbot/settings
+chown -R www-data:www-data "/opt/killbot/settings/\${domain_without_www}"
+chmod 775 "/opt/killbot/settings/\${domain_without_www}"
 
 FILE1="/etc/apache2/sites-enabled/\$domain_without_www-killbot.conf"
 FILE2="/etc/apache2/sites-enabled/\$domain_without_www.conf"
@@ -4640,6 +5607,9 @@ fi
 http_code=\$(curl -s -o /dev/null -w "%{http_code}" \
   --connect-timeout 5 --max-time 10 \
   --insecure \
+  -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+  -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" \
+  -H "Accept-Language: ru,en;q=0.9" \
   --resolve \$domain:443:\$backend_ip \
   https://\$domain)
 
@@ -4652,6 +5622,9 @@ elif [ "\$server_config_error" -eq 0 ]; then
     http_code=\$(curl -s -o /dev/null -w "%{http_code}" \
       --connect-timeout 5 --max-time 10 \
       --insecure \
+      -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+      -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" \
+      -H "Accept-Language: ru,en;q=0.9" \
       -H "Host: \$domain" \
       https://\$backend_ip/)
 
@@ -4663,6 +5636,9 @@ elif [ "\$server_config_error" -eq 0 ]; then
         # fallback №2 (HTTP)
         http_code=\$(curl -s -o /dev/null -w "%{http_code}" \
           --connect-timeout 5 --max-time 10 \
+          -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+          -H "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8" \
+          -H "Accept-Language: ru,en;q=0.9" \
           -H "Host: \$domain" \
           http://\$backend_ip/)
 
@@ -4968,97 +5944,6 @@ if [[ "\$enabled_value" != "0" ]]; then
 fi
 
 
-#sudo systemctl reload apache2
-
-lang="ru"
-metrika=""
-instanceID=""
-
-
-token_killbot=$KILLBOT_ACCOUNT_TOKEN  # partner API key
-tokens_file="/opt/killbot/tokens"
-#Read token from file if exist
-if [[ -n "\$email" && -z "\$token" ]]; then
-    token=\$(grep "^\$email:" "\$tokens_file" | cut -d':' -f2)
-fi
-
-kb_domain=""
-
-if curl --connect-timeout 5 -k -m 3 -sL "https://killbot.ru/api/login" | grep -q '^{.*"code":'; then
-    kb_domain="killbot.ru"
-else
-    kb_domain="my.kill-bot.net"
-fi
-
-if [[ -z "\$token" ]]; then
-    
-    kb_url="https://\$kb_domain/api/login?create=1&d=\$domain"
-
-    echo "Creating account on KillBot for email = \$email"
-    response=\$(curl --connect-timeout 5 -s -k -H "X-Token: \$token_killbot" -H "X-Email: \$email" "\$kb_url")
-
-    #echo "response = \$response"
-
-    code=\$(echo "\$response" | jq -r '.code')
-    message=\$(echo "\$response" | jq -r '.message')
-
-    #error check
-    if [[ "\$code" -ne 200 ]]; then
-        echo "Error: Account for \$email already exist. To continue take your API key: https://killbot.ru/api-key ( or https://killbot.ru/api-key ) and run command with your API token like this: "
-        echo "kb install -d \$domain -t YOUR_API_TOKEN -ip \$backend_ip"
-        echo "Original error message: \$message"
-        exit 1
-    fi
-    
-    token=\$(echo "\$response" | jq -r '.data')
-    echo "\$email:\$token" >> "\$tokens_file"
-    echo "Token saved to file: \$tokens_file"
-fi
-
-echo "Creating the KillBot script"
-kb_url="https://\$kb_domain/api/create_script?integration_type=2&instance_id=\$instanceID&ip=\$backend_ip&url=https://\$domain"
-response=\$(curl --connect-timeout 5 -s -k -H "X-Email: \$email" -H "X-Token: \$token_killbot" -H "X-Tokenauth: \$token" "\$kb_url")
-#echo "\$response"
-
-# Check if JSON is correct
-code=\$(echo "\$response" | jq -r '.code' 2>/dev/null)
-message=\$(echo "\$response" | jq -r '.message' 2>/dev/null)
-
-# IF parse error
-if [ \$? -ne 0 ] || ! [[ "\$code" =~ ^[0-9]+\$ ]]; then
-    echo "Error: Failed to parse JSON response"
-    echo "URL: \$kb_url"
-    echo "Response: \$response"
-    exit 1
-fi
-
-code=\$(echo "\$response" | jq -r '.code')
-message=\$(echo "\$response" | jq -r '.message')
-
-if [ "\$code" != "200" ]; then
-    echo "Error: \$message"
-    exit 1
-fi
-
-json_data=\$(echo "\$response" | jq -r '.data' | jq -r '.')
-cv_json=\$(echo "\$json_data" | jq -r '.cv' | jq -r '.')
-metrika=\$(echo "\$json_data" | jq -r '.metrika' | jq -r '.')
-
-php_script=\$(echo "\$cv_json" | jq -r '.php')
-php_script_escaped=\$(echo "\$php_script" | sed 's/\\\$/\\\\&/g')
-apache_script=\$(echo "\$cv_json" | jq -r '.apache')
-lua_script=\$(echo "\$cv_json" | jq -r '.lua')
-lua_script2=\$(echo "\$cv_json" | jq -r '.lua2')
-
-#echo "PHP Script: \$php_script"
-#echo "Apache Config: \$apache_script"
-#echo "LUA Config: \$lua_script"
-
-
-#Updating kb.lus
-#sed "s|kb_lua_script|\$lua_script|g" /opt/killbot/kb.lua > /opt/killbot/lua/\$domain_without_www.lua
-
-
 make_lua_array() {
     local varname="\$1"
     local values="\$2"
@@ -5090,6 +5975,31 @@ is_wildcard_cert() {
 
 wlpath="\$wlpath,/.well-known/"
 
+php_script=""
+apache_script=""
+lua_script=""
+lua_script2=""
+if [[ -n "\$cv_b64" ]]; then
+    cv_json=\$(printf '%s' "\$cv_b64" | base64 -d 2>/dev/null || true)
+    if [[ -z "\$cv_json" ]]; then
+        echo "Error: invalid -cv (base64 decode failed)" >&2
+        exit 1
+    fi
+    php_script=\$(printf '%s' "\$cv_json" | jq -r '.php // empty')
+    apache_script=\$(printf '%s' "\$cv_json" | jq -r '.apache // empty')
+    lua_script=\$(printf '%s' "\$cv_json" | jq -r '.lua // empty')
+    lua_script2=\$(printf '%s' "\$cv_json" | jq -r '.lua2 // empty')
+    if [[ -z "\$lua_script" || "\$lua_script" == "null" ]]; then
+        lua_script="user_agent,remote_addr,kb_session,http_host"
+        echo "Warning: cv lua formula empty, using default lua hash fields"
+    else
+        echo "OK: cv hash formula received from KillBot server"
+    fi
+else
+    lua_script="user_agent,remote_addr,kb_session,http_host"
+    echo "Warning: cv not provided, using default lua hash fields"
+fi
+
 lua_agents=\$(make_lua_array "allowed_agents" "\$wlua")
 lua_paths=\$(make_lua_array "allowed_paths" "\$wlpath")
 lua_ips=\$(make_lua_array "allowed_ips" "\$wlip")
@@ -5115,8 +6025,56 @@ if [[ "\$le" -eq 0 ]]; then
     echo "For self signed serts configure Apache for all subdomains"
 fi
 
+# sed replacement: & means "the matched text", so a query & would become kb_lua_paths.
+kb_sed_repl() {
+    local s="\$1"
+    s="\${s//\\\\/\\\\\\\\}"
+    s="\${s//&/\\\\&}"
+    s="\${s//|/\\\\|}"
+    printf '%s' "\$s"
+}
+
+# Replace text in an existing file without a temporary file next to it.
+# sed -i creates sedXXXXXX in the same directory, which fails when that
+# directory cannot take a new file even if the target file can be rewritten.
+kb_sed_file() {
+    local file="\$1"
+    shift
+    local body
+    if [ ! -f "\$file" ]; then
+        echo "missing \$file" >&2
+        return 1
+    fi
+    body=\$(sed "\$@" "\$file") || return 1
+    printf '%s\n' "\$body" > "\$file"
+}
+
 #Updating kb.lua
-sed -e "s|kb_domain|\$domain_without_www|g" -e "s|kb_lua_script|\$lua_script|g" -e "s|kb2_lua_script|\$lua_script2|g" -e "s|kb_lua_agents|\$lua_agents|g" -e "s|kb_lua_paths|\$lua_paths|g" -e "s|kb_lua_ips|\$lua_ips|g" /opt/killbot/kb.lua > /opt/killbot/lua/\$domain_without_www.lua
+lua_paths_sed="\$(kb_sed_repl "\$lua_paths")"
+lua_agents_sed="\$(kb_sed_repl "\$lua_agents")"
+lua_ips_sed="\$(kb_sed_repl "\$lua_ips")"
+lua_script_sed="\$(kb_sed_repl "\$lua_script")"
+lua_script2_sed="\$(kb_sed_repl "\$lua_script2")"
+domain_sed="\$(kb_sed_repl "\$domain_without_www")"
+sed -e "s|kb_domain|\${domain_sed}|g" -e "s|kb_lua_script|\${lua_script_sed}|g" -e "s|kb2_lua_script|\${lua_script2_sed}|g" -e "s|kb_lua_agents|\${lua_agents_sed}|g" -e "s|kb_lua_paths|\${lua_paths_sed}|g" -e "s|kb_lua_ips|\${lua_ips_sed}|g" /opt/killbot/kb.lua > /opt/killbot/lua/\$domain_without_www.lua
+if [ -f "/opt/killbot/lua/\$domain_without_www-waf.lua" ]; then
+    waf_body=\$(sed 's/if waf_on == 1 then/if waf_on == 1 and #rules > 0 then/' "/opt/killbot/lua/\$domain_without_www-waf.lua") || true
+    if [ -n "\$waf_body" ]; then
+        printf '%s\n' "\$waf_body" > "/opt/killbot/lua/\$domain_without_www-waf.lua"
+    fi
+fi
+
+kb_prepare_visit_log() {
+    local f="\$1"
+    sudo mkdir -p /var/log/apache2
+    if [ ! -e "\$f" ]; then
+        sudo touch "\$f" || return 0
+    fi
+    sudo chown www-data:adm "\$f" 2>/dev/null || sudo chown www-data:www-data "\$f" || true
+    sudo chmod 640 "\$f" || true
+}
+kb_prepare_visit_log "/var/log/apache2/\${domain_without_www}.verified.access.log"
+kb_prepare_visit_log "/var/log/apache2/\${domain_without_www}.passed.access.log"
 
 
 
@@ -5124,14 +6082,17 @@ sed -e "s|kb_domain|\$domain_without_www|g" -e "s|kb_lua_script|\$lua_script|g" 
 #chmod 755 /opt/killbot/php/\$domain_without_www.php
 
 #Updating apache443-killbot.sh
-sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*apache_script\*\*\*|\$apache_script|g"  -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443-killbot.sh > /opt/killbot/sh/\$domain_without_www-killbot.sh
+sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*apache_script\*\*\*|\$apache_script|g" -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443-killbot.sh > /opt/killbot/sh/\$domain_without_www-killbot.sh
 sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443.sh > /opt/killbot/sh/\$domain_without_www.sh
 
 #Disable SSL if the domain does not have "www"
+# * must be escaped: sed treats it as "repeat", so ***www_ssl_on*** would stay in the file.
 if [[ "\$ip_without_www_list" == "\$ip_with_www_list" && -n "\$ip_without_www_list" ]]; then
-    sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www-killbot.sh    
+    sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www-killbot.sh
+    sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www.sh
 else
-    sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www-killbot.sh    
+    sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www-killbot.sh
+    sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www.sh
 fi
 
 sudo chmod +x /opt/killbot/sh/\$domain_without_www-killbot.sh /opt/killbot/sh/\$domain_without_www.sh
@@ -5169,22 +6130,28 @@ else
     exit 1
 fi
 
-# Disable SSL if the domain does not have www
+# Disable SSL if the domain does not have www.
+# Same escaped pattern as above: an unescaped * does not match the placeholder.
 if [[ "\$ip_without_www_list" == "\$ip_with_www_list" && -n "\$ip_without_www_list" ]]; then
-    sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /etc/apache2/sites-available/\$domain_without_www.conf    
+    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" || exit 1
 else
-    sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /etc/apache2/sites-available/\$domain_without_www.conf
+    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|\*\*\*www_ssl_on\*\*\*||g" || exit 1
 fi
 
 if [ "\$backend_ip" != "localhost" ]; then
     echo "The Apache server for the site \$domain_without_www is configured as a reverse proxy to IP=\$backend_ip"
-    sed -i "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g" /etc/apache2/sites-available/\$domain_without_www-killbot.conf
-    sed -i "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g" /etc/apache2/sites-available/\$domain_without_www.conf
+    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www-killbot.conf" -e "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g"
+    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g"
 else
     echo "The Apache server for the site \$domain_without_www is configured to the localhost directory \$folder"
 fi
 
-sed -i 's|\.access\.log combined\$|.access.log combined_kb|' /etc/apache2/sites-available/\$domain_without_www-killbot.conf
+kb_sed_file "/etc/apache2/sites-available/\$domain_without_www-killbot.conf" -e 's|\.access\.log combined\$|.access.log combined_kb|'
+
+kb_ensure_waf_lua "\$domain_without_www" || exit 1
+if [[ -n "\$admin_mode" || -n "\$admin_b64" ]]; then
+    kb_apply_admin_apache || exit 1
+fi
 
 apache_check=\$(sudo apachectl configtest 2>&1)
 
@@ -5350,36 +6317,7 @@ fi
 SERVER_IP=$(curl -s http://checkip.amazonaws.com)
 #echo "Public server IP: $SERVER_IP"
 
-# Adding blocking rules to prevent the site from being accessed by IP address
-#BLOCK_RULES_80="\n<VirtualHost 127.0.0.1:8080>\n    ServerName $SERVER_IP\n    <Location '/kb.php'>\n        Require all granted\n    </Location>\n    <Location '/'>\n        Require all denied\n        ErrorDocument 403 'Forbidden'\n    </Location>\n</VirtualHost>\n"
-#BLOCK_RULES_443="\n<VirtualHost 127.0.0.1:8443>\n    ServerName $SERVER_IP\n    <Location '/kb.php'>\n        Require all granted\n    </Location>\n    <Location '/'>\n        Require all denied\n        ErrorDocument 403 'Forbidden'\n    </Location>\n</VirtualHost>\n"
-
-BLOCK_RULES_443="\n<VirtualHost 127.0.0.1:8443>\n    ServerName $SERVER_IP\n    ServerAlias 127.0.0.1 localhost\n    DocumentRoot /var/www/html\n\n    SSLEngine on\n    SSLCertificateFile      /etc/ssl/certs/ssl-cert-snakeoil.pem\n    SSLCertificateKeyFile /etc/ssl/private/ssl-cert-snakeoil.key\n\n    <Directory \"/var/www/html\">\n        Require all denied\n        <Files \"kb.php\">\n            Require all granted\n        </Files>\n        <Files \"le_receive_cert.php\">\n            Require all granted\n        </Files>\n    </Directory>\n\n</VirtualHost>\n"
-BLOCK_RULES_80="\n<VirtualHost 127.0.0.1:8080>\n    ServerName $SERVER_IP\n    DocumentRoot /var/www/html\n\n      RewriteEngine On\n\n    RewriteCond %{REQUEST_METHOD} ^OPTIONS\n\n    RewriteRule .* - [R=403,L]\n\n  <Directory \"/var/www/html\">\n        Require all denied\n        <Files \"kb.php\">\n            Require all granted\n        </Files>\n        <Files \"le_receive_cert.php\">\n            Require all granted\n        </Files>\n    </Directory>\n\n</VirtualHost>\n"
-
-FILE="/etc/apache2/sites-available/000-default.conf"
-if [ -f "$FILE" ]; then
-    if ! grep -q "ServerName $SERVER_IP" "$FILE"; then
-        echo -e "$BLOCK_RULES_80" | sudo tee -a "$FILE" > /dev/null
-        echo "HTTP IP rules added to $FILE"
-    fi
-    if ! awk -v ip="$SERVER_IP" '
-        /<VirtualHost 127.0.0.1:8443>/ { in_v=1; block="" }
-        in_v { block = block $0 "\n" }
-        in_v && /<\/VirtualHost>/ {
-            if (block ~ ("ServerName " ip)) { found=1 }
-            in_v=0
-        }
-        END { exit !found }
-    ' "$FILE"; then
-        echo -e "$BLOCK_RULES_443" | sudo tee -a "$FILE" > /dev/null
-        echo "HTTPS IP vhost added to $FILE"
-    else
-        echo "Rules already exist in $FILE"
-    fi
-else
-    echo "File $FILE not found, skipping..."
-fi
+# 000-default.conf is written once above. Do not append a second pair of vhosts.
 
 # Stopping Apache before making changes
 sudo systemctl stop apache2
@@ -5720,6 +6658,957 @@ echo "Apache log rotation is now configured to keep 3 days of logs"
 sudo systemctl daemon-reexec
 sudo systemctl daemon-reload
 
+mkdir -p /opt/killbot/sh /opt/killbot/lua
+cat > /opt/killbot/sh/waf_http_data.sh << 'WAF_HTTP_DATA_EOF'
+#!/bin/bash
+# Build /opt/killbot/lua/{domain}-waf.lua the same way kb.lua is written:
+# php prints the lua, the shell redirects it onto the final file.
+# Args: domain base64-json
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 domain b64" >&2
+  exit 1
+fi
+
+domain=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+b64=$(printf '%s' "$2" | tr -d '[:space:]')
+if ! printf '%s' "$domain" | grep -Eq '^[a-z0-9.-]+$' || printf '%s' "$domain" | grep -q '\.\.'; then
+  echo "invalid domain" >&2
+  exit 1
+fi
+if ! printf '%s' "$b64" | grep -Eq '^[A-Za-z0-9+/=]+$'; then
+  echo "bad waf_http_data" >&2
+  exit 1
+fi
+
+mkdir -p /opt/killbot/lua
+
+kb_link_waf_lua() {
+  local domain="$1"
+  local waf="/opt/killbot/lua/${domain}-waf.lua"
+  local site="/opt/killbot/lua/${domain}.lua"
+  local body updated
+  if [ -f "$waf" ]; then
+    body=$(sed 's/if waf_on == 1 then/if waf_on == 1 and #rules > 0 then/' "$waf") || return 1
+    if [ -n "$body" ]; then
+      printf '%s\n' "$body" > "$waf"
+      chmod 644 "$waf"
+    fi
+  fi
+  if [ ! -f "$site" ]; then
+    return 0
+  fi
+  if grep -q 'kb_waf_first' "$site"; then
+    return 0
+  fi
+  updated=$(KB_SITE="$site" KB_DOMAIN="$domain" php << 'PHP'
+<?php
+$site = (string) getenv('KB_SITE');
+$domain = (string) getenv('KB_DOMAIN');
+if (!preg_match('/^[a-z0-9.-]+$/', $domain) || strpos($domain, '..') !== false) {
+    fwrite(STDERR, "invalid domain\n");
+    exit(1);
+}
+$body = file_get_contents($site);
+if (!is_string($body) || $body === '') {
+    fwrite(STDERR, "cannot read site lua\n");
+    exit(1);
+}
+$needle = "function handle(r)\n";
+$pos = strpos($body, $needle);
+if ($pos === false) {
+    fwrite(STDERR, "handle() missing\n");
+    exit(1);
+}
+$pos += strlen($needle);
+$block = "    -- kb_waf_first\n"
+    . "    do\n"
+    . "        local waf_chunk = loadfile(\"/opt/killbot/lua/{$domain}-waf.lua\")\n"
+    . "        if waf_chunk then\n"
+    . "            local loaded = pcall(waf_chunk)\n"
+    . "            if loaded and type(waf_access) == \"function\" then\n"
+    . "                local ran, waf_result = pcall(waf_access, r)\n"
+    . "                if ran and waf_result ~= nil and waf_result ~= apache2.OK and waf_result ~= apache2.DECLINED then\n"
+    . "                    return waf_result\n"
+    . "                end\n"
+    . "            end\n"
+    . "        end\n"
+    . "    end\n\n";
+echo substr($body, 0, $pos) . $block . substr($body, $pos);
+exit(0);
+PHP
+)
+  if [ -z "$updated" ]; then
+    echo "cannot link waf lua" >&2
+    return 1
+  fi
+  printf '%s\n' "$updated" > "$site"
+  chmod 644 "$site"
+}
+
+out="/opt/killbot/lua/${domain}-waf.lua"
+
+lua_body=$(WAF_DOMAIN="$domain" WAF_B64="$b64" php << 'PHP'
+<?php
+$domain = strtolower((string) getenv('WAF_DOMAIN'));
+$raw = preg_replace('/\s+/', '', (string) getenv('WAF_B64'));
+if (!preg_match('/^[a-z0-9.-]+$/', $domain) || strpos($domain, '..') !== false) {
+    fwrite(STDERR, "invalid domain\n");
+    exit(1);
+}
+if ($raw === '' || !preg_match('/^[A-Za-z0-9+\/=]+$/', $raw)) {
+    fwrite(STDERR, "bad waf_http_data\n");
+    exit(1);
+}
+$json = base64_decode($raw, true);
+$decoded = json_decode((string) $json, true);
+if (!is_array($decoded)) {
+    fwrite(STDERR, "bad waf json\n");
+    exit(1);
+}
+$waf_on = 1;
+$admin_in = array();
+$rules_sent = false;
+if (isset($decoded['rules']) || isset($decoded['admin']) || array_key_exists('waf_on', $decoded)) {
+    $rules_sent = array_key_exists('rules', $decoded);
+    $rules = ($rules_sent && is_array($decoded['rules'])) ? $decoded['rules'] : array();
+    if (array_key_exists('waf_on', $decoded)) {
+        $waf_on = !empty($decoded['waf_on']) ? 1 : 0;
+    }
+    $admin_in = (isset($decoded['admin']) && is_array($decoded['admin'])) ? $decoded['admin'] : array();
+}
+else {
+    $rules = $decoded;
+}
+
+$path_types = array('none', 'number', 'string', 'string_space', 'safe', 'safe_short');
+$value_types = array_merge($path_types, array('json', 'serialized', 'email', 'url', 'ip', 'uuid', 'date', 'bool', 'float', 'hex', 'base64', 'phone'));
+$body_types = array_merge($value_types, array('html', 'php', 'js'));
+
+function waf_keep($value, $allowed) {
+    $value = (string) $value;
+    return in_array($value, $allowed, true) ? $value : '';
+}
+
+function waf_list($values, $allowed) {
+    if (!is_array($values)) {
+        return array();
+    }
+    $out = array();
+    foreach ($values as $value) {
+        $value = waf_keep($value, $allowed);
+        if ($value !== '' && !in_array($value, $out, true)) {
+            $out[] = $value;
+        }
+    }
+    return $out;
+}
+
+function waf_len($value) {
+    $length = (int) $value;
+    if ($length < 0) {
+        return 0;
+    }
+    if ($length > 10000000) {
+        return 10000000;
+    }
+    return $length;
+}
+
+function waf_quote($value) {
+    $value = str_replace(array("\\", "'", "\r", "\n", "\0"), array("\\\\", "\\'", "", "", ""), (string) $value);
+    return "'" . $value . "'";
+}
+
+function waf_lua_strings($values) {
+    $parts = array();
+    foreach ($values as $value) {
+        $parts[] = waf_quote($value);
+    }
+    return '{' . implode(',', $parts) . '}';
+}
+
+$lua_rules = array();
+foreach (array_slice($rules, 0, 200) as $group) {
+    if (!is_array($group)) {
+        continue;
+    }
+    $paths_in = isset($group['paths']) && is_array($group['paths']) ? $group['paths'] : array();
+    $params_in = isset($group['params']) && is_array($group['params']) ? $group['params'] : array();
+    $paths = array();
+    foreach (array_slice($paths_in, 0, 30) as $path) {
+        if (!is_array($path)) {
+            continue;
+        }
+        $mask = isset($path['mask']) ? trim((string) $path['mask']) : '';
+        if ($mask === '' || (isset($mask[0]) && $mask[0] !== '/' && $mask[0] !== '*')) {
+            continue;
+        }
+        if (preg_match('/[\s\'"`;\\\\<>|#&=]/', $mask) || strpos($mask, '..') !== false) {
+            continue;
+        }
+        if (strlen($mask) > 1024) {
+            $mask = substr($mask, 0, 1024);
+        }
+        $paths[] = array(
+            'mask' => $mask,
+            'allow_get' => !empty($path['allow_get']) ? 1 : 0,
+            'allow_post' => !empty($path['allow_post']) ? 1 : 0,
+            'max_length' => waf_len(isset($path['max_length']) ? $path['max_length'] : 0),
+            'validators' => waf_list(isset($path['validators']) ? $path['validators'] : array(), $path_types),
+        );
+    }
+    if (!$paths) {
+        continue;
+    }
+    $params = array();
+    foreach (array_slice($params_in, 0, 40) as $param) {
+        if (!is_array($param)) {
+            continue;
+        }
+        $name = isset($param['name']) ? trim((string) $param['name']) : '';
+        if (!preg_match('/^[\p{L}\p{N}_\-\[\]*]{1,128}$/u', $name)) {
+            continue;
+        }
+        $extensions = array();
+        $ext_raw = isset($param['extensions']) ? strtolower((string) $param['extensions']) : '';
+        foreach (preg_split('/[\s,;]+/', $ext_raw) as $ext) {
+            $ext = ltrim((string) $ext, '.');
+            if ($ext !== '' && preg_match('/^[a-z0-9]{1,10}$/', $ext) && !in_array($ext, $extensions, true)) {
+                $extensions[] = $ext;
+            }
+            if (count($extensions) >= 30) {
+                break;
+            }
+        }
+        $files = !empty($param['files']) ? 1 : 0;
+        if ($files && !$extensions) {
+            $files = 0;
+        }
+        $params[] = array(
+            'name' => $name,
+            'get' => !empty($param['get']) ? 1 : 0,
+            'post' => !empty($param['post']) ? 1 : 0,
+            'max_length' => waf_len(isset($param['max_length']) ? $param['max_length'] : 0),
+            'validators' => waf_list(isset($param['validators']) ? $param['validators'] : array(), $value_types),
+            'body_types' => waf_list(isset($param['body_types']) ? $param['body_types'] : array(), $body_types),
+            'files' => $files,
+            'extensions' => $extensions,
+        );
+    }
+    $lua_rules[] = array('paths' => $paths, 'params' => $params);
+}
+
+$chunks = array();
+foreach ($lua_rules as $rule) {
+    $path_chunks = array();
+    foreach ($rule['paths'] as $path) {
+        $path_chunks[] = '{mask=' . waf_quote($path['mask'])
+            . ',allow_get=' . (int) $path['allow_get']
+            . ',allow_post=' . (int) $path['allow_post']
+            . ',max_length=' . (int) $path['max_length']
+            . ',validators=' . waf_lua_strings($path['validators']) . '}';
+    }
+    $param_chunks = array();
+    foreach ($rule['params'] as $param) {
+        $param_chunks[] = '{name=' . waf_quote($param['name'])
+            . ',get=' . (int) $param['get']
+            . ',post=' . (int) $param['post']
+            . ',max_length=' . (int) $param['max_length']
+            . ',validators=' . waf_lua_strings($param['validators'])
+            . ',body_types=' . waf_lua_strings($param['body_types'])
+            . ',files=' . (int) $param['files']
+            . ',extensions=' . waf_lua_strings($param['extensions']) . '}';
+    }
+    $chunks[] = '{paths={' . implode(',', $path_chunks) . '},params={' . implode(',', $param_chunks) . '}}';
+}
+
+$admin_paths = array();
+$admin_users = array();
+$admin_ips = array();
+$admin_path_lines = isset($admin_in['paths']) ? $admin_in['paths'] : array();
+if (!is_array($admin_path_lines)) {
+    $admin_path_lines = preg_split('/\r\n|\n|\r/', (string) $admin_path_lines);
+}
+foreach (array_slice($admin_path_lines, 0, 80) as $mask) {
+    $mask = trim((string) $mask);
+    if ($mask === '' || ($mask[0] !== '/' && $mask[0] !== '*')) {
+        continue;
+    }
+    if (preg_match('/[\s\'"`;\\\\<>|#&=]/', $mask) || strpos($mask, '..') !== false) {
+        continue;
+    }
+    if (strlen($mask) > 1024) {
+        $mask = substr($mask, 0, 1024);
+    }
+    if (!in_array($mask, $admin_paths, true)) {
+        $admin_paths[] = $mask;
+    }
+}
+$admin_user_lines = isset($admin_in['user_ids']) ? $admin_in['user_ids'] : array();
+if (!is_array($admin_user_lines)) {
+    $admin_user_lines = preg_split('/\r\n|\n|\r/', (string) $admin_user_lines);
+}
+foreach (array_slice($admin_user_lines, 0, 80) as $user_id) {
+    $user_id = trim((string) $user_id);
+    if (preg_match('/^[0-9]{1,20}$/', $user_id) && $user_id !== '0' && !in_array($user_id, $admin_users, true)) {
+        $admin_users[] = $user_id;
+    }
+}
+$admin_ip_lines = isset($admin_in['ips']) ? $admin_in['ips'] : array();
+if (!is_array($admin_ip_lines)) {
+    $admin_ip_lines = preg_split('/\r\n|\n|\r/', (string) $admin_ip_lines);
+}
+foreach (array_slice($admin_ip_lines, 0, 80) as $ip) {
+    $ip = trim((string) $ip);
+    if (filter_var($ip, FILTER_VALIDATE_IP) && !in_array($ip, $admin_ips, true)) {
+        $admin_ips[] = $ip;
+    }
+}
+$admin_on = 0;
+if (array_key_exists('enable', $admin_in)) {
+    $admin_on = !empty($admin_in['enable']) ? 1 : 0;
+} elseif (!empty($admin_paths)) {
+    $admin_on = 1;
+}
+
+$out = '/opt/killbot/lua/' . $domain . '-waf.lua';
+$kept_rules = null;
+if (!$rules_sent && isset($decoded['admin']) && is_file($out)) {
+    $old = file_get_contents($out);
+    if (is_string($old) && preg_match('/^local rules = \{.*?\n\}/ms', $old, $rm)) {
+        $kept_rules = $rm[0];
+    }
+    if (is_string($old) && !array_key_exists('waf_on', $decoded) && preg_match('/^local waf_on = ([01])\s*$/m', $old, $wm)) {
+        $waf_on = (int) $wm[1];
+    }
+}
+
+$lua = "require \"apache2\"\n\n";
+if ($kept_rules !== null) {
+    $lua .= $kept_rules . "\n";
+} else {
+    $lua .= "local rules = {\n" . implode(",\n", $chunks) . "\n}\n";
+}
+$lua .= 'local waf_on = ' . (int) $waf_on . "\n";
+$lua .= 'local admin_paths = ' . waf_lua_strings($admin_paths) . "\n";
+$lua .= 'local admin_users = ' . waf_lua_strings($admin_users) . "\n";
+$lua .= 'local admin_ips = ' . waf_lua_strings($admin_ips) . "\n";
+$lua .= 'local admin_on = ' . (int) $admin_on . "\n";
+$lua .= <<<'LUA'
+
+local function mask_match(mask, value)
+    if mask == "*" then
+        return true
+    end
+    if mask == nil or value == nil then
+        return false
+    end
+    local pat = "^"
+    local buf = ""
+    local function flush(star)
+        if buf ~= "" then
+            pat = pat .. buf:gsub("([^%w])", "%%%1")
+            buf = ""
+        end
+        if star then
+            pat = pat .. ".*"
+        end
+    end
+    for i = 1, #mask do
+        local c = mask:sub(i, i)
+        if c == "*" then
+            flush(true)
+        else
+            buf = buf .. c
+        end
+    end
+    flush(false)
+    pat = pat .. "$"
+    return value:match(pat) ~= nil
+end
+
+local function too_long(value, limit)
+    limit = tonumber(limit) or 0
+    if limit <= 0 then
+        return false
+    end
+    return #value > limit
+end
+
+local function has_comment(value)
+    return value:find("--", 1, true) or value:find("/*", 1, true) or value:find("*/", 1, true)
+end
+
+local function has_byte(value, forbidden)
+    for i = 1, #value do
+        if forbidden:find(value:sub(i, i), 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function ascii_token(value, allow_space)
+    for i = 1, #value do
+        local c = value:sub(i, i)
+        local b = c:byte()
+        if b < 128 then
+            if not c:match("[%w_%-]") and not (allow_space and c == " ") then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function type_ok(kind, value)
+    if kind == "none" then
+        return true
+    end
+    if kind == "number" then
+        return value:match("^%d+$") ~= nil
+    end
+    if kind == "string" then
+        return ascii_token(value, false)
+    end
+    if kind == "string_space" then
+        return ascii_token(value, true)
+    end
+    if kind == "safe" then
+        return not has_comment(value) and not has_byte(value, ".*'\"`;\\-#()<>|&,%?=+{}[]`")
+    end
+    if kind == "safe_short" then
+        return not has_comment(value) and not has_byte(value, "'\"`;\\#<>")
+    end
+    if kind == "json" then
+        return value:match("^%s*[{%[]") ~= nil
+    end
+    if kind == "serialized" then
+        return value:match("^%s*[aObisdN]:") ~= nil
+    end
+    if kind == "email" then
+        return value:match("^[%w%._%+%-]+@[%w%.%-]+%.[%a][%a]+$") ~= nil
+    end
+    if kind == "url" then
+        return value:match("^https?://[%w%.%-%_%~%:%/%?#%[%]%@%!%$%&%'%(%)%*%+%,%;%=]+$") ~= nil
+    end
+    if kind == "ip" then
+        return value:match("^%d+%.%d+%.%d+%.%d+$") ~= nil or value:match("^[%x:]+$") ~= nil
+    end
+    if kind == "uuid" then
+        return value:match("^[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+$") ~= nil
+    end
+    if kind == "date" then
+        return value:match("^%d%d%d%d%-%d%d%-%d%d$") ~= nil or value:match("^%d%d%.%d%d%.%d%d%d%d$") ~= nil
+    end
+    if kind == "bool" then
+        local low = value:lower()
+        return low == "0" or low == "1" or low == "true" or low == "false" or low == "yes" or low == "no"
+    end
+    if kind == "float" then
+        return value:match("^%-?%d+%.?%d*$") ~= nil or value:match("^%-?%d*%.%d+$") ~= nil
+    end
+    if kind == "hex" then
+        return value:match("^[0-9a-fA-F]+$") ~= nil
+    end
+    if kind == "base64" then
+        return value:match("^[A-Za-z0-9%+/=]+$") ~= nil
+    end
+    if kind == "phone" then
+        return value:match("^%+?[%d%s%-%(%)]+$") ~= nil and value:match("%d") ~= nil
+    end
+    if kind == "html" or kind == "php" or kind == "js" then
+        return not value:find("\0", 1, true)
+    end
+    return false
+end
+
+local function any_type(kinds, value)
+    if kinds == nil or #kinds == 0 then
+        return true
+    end
+    for _, kind in ipairs(kinds) do
+        if type_ok(kind, value) then
+            return true
+        end
+    end
+    return false
+end
+
+local function find_param(params, name)
+    local star = nil
+    for _, param in ipairs(params) do
+        if param.name == name then
+            return param
+        end
+        if param.name == "*" then
+            star = param
+        end
+    end
+    return star
+end
+
+local function values_of(raw)
+    if type(raw) == "table" then
+        return raw
+    end
+    return {raw}
+end
+
+local function check_fields(params, fields, from_post)
+    for name, raw in pairs(fields) do
+        local param = find_param(params, tostring(name))
+        if param == nil then
+            return false
+        end
+        if from_post then
+            if param.post ~= 1 then
+                return false
+            end
+        elseif param.get ~= 1 then
+            return false
+        end
+        local kinds = {}
+        for _, kind in ipairs(param.validators or {}) do
+            kinds[#kinds + 1] = kind
+        end
+        if from_post then
+            for _, kind in ipairs(param.body_types or {}) do
+                kinds[#kinds + 1] = kind
+            end
+        end
+        for _, value in ipairs(values_of(raw)) do
+            value = tostring(value)
+            if too_long(value, param.max_length) or not any_type(kinds, value) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function file_ok(params, body)
+    local saw = false
+    for name in body:gmatch('filename="([^"]+)"') do
+        saw = true
+        local ext = name:match("%.([%w]+)$")
+        ext = ext and ext:lower() or ""
+        local param = find_param(params, "*")
+        if param == nil or param.files ~= 1 then
+            return false
+        end
+        local allowed = false
+        for _, one in ipairs(param.extensions or {}) do
+            if one == ext then
+                allowed = true
+            end
+        end
+        if not allowed then
+            return false
+        end
+    end
+    if not saw then
+        return true
+    end
+    return true
+end
+
+local function list_has(list, value)
+    if value == nil or value == "" then
+        return false
+    end
+    for _, one in ipairs(list or {}) do
+        if one == value then
+            return true
+        end
+    end
+    return false
+end
+
+local function sh_quote(value)
+    value = tostring(value or "")
+    value = value:gsub("[\r\n]", " ")
+    return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
+local function request_ip(r)
+    local ip = ""
+    if r.subprocess_env then
+        ip = r.subprocess_env["REAL_REMOTE_ADDR"] or ""
+    end
+    if ip == "" and r.useragent_ip then
+        ip = r.useragent_ip
+    end
+    return ip
+end
+
+local function request_user_id(r)
+    local uid = ""
+    if r.subprocess_env then
+        uid = r.subprocess_env["KB_LOG_KBUSERID"] or ""
+    end
+    if uid == "" or uid == "NONE" then
+        local cookie = ""
+        if r.headers_in then
+            cookie = r.headers_in["Cookie"] or ""
+        end
+        uid = cookie:match("kbUserID=([^;]+)") or ""
+    end
+    return uid
+end
+
+local function show_verification(r)
+    local xff = ""
+    local ua = ""
+    local host = ""
+    if r.headers_in then
+        xff = r.headers_in["X-Forwarded-For"] or ""
+        ua = r.headers_in["User-Agent"] or ""
+        host = r.headers_in["Host"] or ""
+    end
+    local ip = request_ip(r)
+    local cmd = "KB_CLI_XFF=" .. sh_quote(xff) ..
+        " KB_CLI_IP=" .. sh_quote(ip) ..
+        " KB_CLI_UA=" .. sh_quote(ua) ..
+        " KB_CLI_HOST=" .. sh_quote(host) ..
+        " php " .. sh_quote("/opt/killbot/html/verification.php")
+    local handle = io.popen(cmd)
+    local result = ""
+    if handle then
+        result = handle:read("*a") or ""
+        handle:close()
+    end
+    r.status = 200
+    r.content_type = "text/html"
+    r:puts(result)
+    return apache2.DONE
+end
+
+local function safe_ipv4(value)
+    if type(value) ~= "string" or #value > 15 then
+        return ""
+    end
+    local a, b, c, d = value:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+    if not a then
+        return ""
+    end
+    local function octet(part)
+        if #part > 1 and part:sub(1, 1) == "0" then
+            return false
+        end
+        local n = tonumber(part)
+        return n ~= nil and n >= 0 and n <= 255
+    end
+    if not octet(a) or not octet(b) or not octet(c) or not octet(d) then
+        return ""
+    end
+    return value
+end
+
+local function safe_ip(value)
+    local v4 = safe_ipv4(value)
+    if v4 ~= "" then
+        return v4
+    end
+    if type(value) ~= "string" or #value < 2 or #value > 39 then
+        return ""
+    end
+    if not value:match("^[%x:]+$") or not value:find(":", 1, true) then
+        return ""
+    end
+    return value
+end
+
+local function safe_user_id(value)
+    if type(value) ~= "string" then
+        return ""
+    end
+    if not value:match("^[0-9]+$") or #value > 20 or value == "0" then
+        return ""
+    end
+    return value
+end
+
+local function show_admin_denied(r)
+    local f = io.open("/opt/killbot/html/admin_denied.html", "r")
+    local result = ""
+    if f then
+        result = f:read("*a") or ""
+        f:close()
+    end
+    local ip = safe_ip(request_ip(r))
+    local uid = safe_user_id(request_user_id(r))
+    if ip == "" then
+        ip = "-"
+    end
+    if uid == "" then
+        uid = "-"
+    end
+    result = result:gsub("{current_ip}", ip)
+    result = result:gsub("{kbUserID}", uid)
+    r.status = 403
+    r.content_type = "text/html; charset=UTF-8"
+    r:puts(result)
+    return apache2.DONE
+end
+
+function waf_access(r)
+    local uri = r.uri or "/"
+    local method = string.upper(r.method or "GET")
+    if waf_on == 1 and #rules > 0 then
+    local matched = nil
+    for _, rule in ipairs(rules) do
+        for _, path in ipairs(rule.paths or {}) do
+            if mask_match(path.mask, uri) then
+                matched = {rule = rule, path = path}
+                break
+            end
+        end
+        if matched then
+            break
+        end
+    end
+    if not matched then
+        r.status = 403
+        return 403
+    end
+    local path = matched.path
+    if too_long(uri, path.max_length) or not any_type(path.validators, uri) then
+        r.status = 403
+        return 403
+    end
+    local is_post = (method == "POST")
+    local is_get = (method == "GET" or method == "HEAD")
+    if is_post then
+        if path.allow_post ~= 1 then
+            r.status = 403
+            return 403
+        end
+    elseif is_get then
+        if path.allow_get ~= 1 then
+            r.status = 403
+            return 403
+        end
+    else
+        r.status = 403
+        return 403
+    end
+    local params = matched.rule.params or {}
+    local args = {}
+    if r.parseargs then
+        args = r:parseargs() or {}
+    end
+    if not check_fields(params, args, false) then
+        r.status = 403
+        return 403
+    end
+    if is_post then
+        local length = 0
+        if r.headers_in then
+            length = tonumber(r.headers_in["Content-Length"] or "0") or 0
+        end
+        if length > 8388608 then
+            r.status = 403
+            return 403
+        end
+        local body = ""
+        if r.requestbody then
+            local ok, got = pcall(function() return r:requestbody() end)
+            if ok and type(got) == "string" then
+                body = got
+            end
+        end
+        if #body > 8388608 then
+            r.status = 403
+            return 403
+        end
+        if not file_ok(params, body) then
+            r.status = 403
+            return 403
+        end
+        local ctype = ""
+        if r.headers_in then
+            ctype = string.lower(r.headers_in["Content-Type"] or "")
+        end
+        if ctype:find("application/x-www-form-urlencoded", 1, true) and body ~= "" then
+            local function url_decode(text)
+                text = text:gsub("+", " ")
+                text = text:gsub("%%(%x%x)", function(hex)
+                    return string.char(tonumber(hex, 16))
+                end)
+                return text
+            end
+            local post = {}
+            for pair in body:gmatch("[^&]+") do
+                local key, val = pair:match("^([^=]*)=?(.*)$")
+                key = url_decode(key or "")
+                val = url_decode(val or "")
+                post[key] = val
+            end
+            if not check_fields(params, post, true) then
+                r.status = 403
+                return 403
+            end
+        elseif body ~= "" then
+            local star = find_param(params, "*")
+            if star and star.post == 1 then
+                local kinds = {}
+                for _, kind in ipairs(star.validators or {}) do
+                    kinds[#kinds + 1] = kind
+                end
+                for _, kind in ipairs(star.body_types or {}) do
+                    kinds[#kinds + 1] = kind
+                end
+                if too_long(body, star.max_length) or not any_type(kinds, body) then
+                    r.status = 403
+                    return 403
+                end
+            end
+        end
+    end
+    end
+    local skip_admin = (uri == "/verification.php" or uri == "/FakeBot.php" or uri == "/access_denied.html" or uri == "/admin_denied.html" or uri == "/too_many_requests.html")
+    if admin_on == 1 and not skip_admin then
+        local is_admin = false
+        for _, mask in ipairs(admin_paths) do
+            if mask_match(mask, uri) then
+                is_admin = true
+                break
+            end
+        end
+        if is_admin then
+            local uid = request_user_id(r)
+            if uid == "" or uid == "0" or uid == "NONE" then
+                return show_verification(r)
+            end
+            local ip = request_ip(r)
+            if not list_has(admin_ips, ip) and not list_has(admin_users, uid) then
+                return show_admin_denied(r)
+            end
+        end
+    end
+    return apache2.OK
+end
+LUA;
+
+echo $lua;
+exit(0);
+PHP
+)
+if [ -z "$lua_body" ]; then
+  echo "cannot write lua" >&2
+  exit 1
+fi
+printf '%s\n' "$lua_body" > "$out"
+chmod 644 "$out"
+kb_link_waf_lua "$domain"
+echo Success
+WAF_HTTP_DATA_EOF
+chmod 755 /opt/killbot/sh/waf_http_data.sh
+
+cat > /opt/killbot/sh/waf_http_admin.sh << 'WAF_HTTP_ADMIN_EOF'
+#!/bin/bash
+# Turn the admin-path check on or off inside the waf lua.
+# The site lua calls that file. Apache config is not changed.
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 domain 0|1" >&2
+  exit 1
+fi
+
+domain=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+enable="$2"
+if ! printf '%s' "$domain" | grep -Eq '^[a-z0-9.-]+$' || printf '%s' "$domain" | grep -q '\.\.'; then
+  echo "invalid domain" >&2
+  exit 1
+fi
+if [ "$enable" != "0" ] && [ "$enable" != "1" ]; then
+  echo "invalid admin flag" >&2
+  exit 1
+fi
+
+kb_link_waf_lua() {
+  local domain="$1"
+  local waf="/opt/killbot/lua/${domain}-waf.lua"
+  local site="/opt/killbot/lua/${domain}.lua"
+  local body updated
+  if [ -f "$waf" ]; then
+    body=$(sed 's/if waf_on == 1 then/if waf_on == 1 and #rules > 0 then/' "$waf") || return 1
+    if [ -n "$body" ]; then
+      printf '%s\n' "$body" > "$waf"
+      chmod 644 "$waf"
+    fi
+  fi
+  if [ ! -f "$site" ]; then
+    return 0
+  fi
+  if grep -q 'kb_waf_first' "$site"; then
+    return 0
+  fi
+  updated=$(KB_SITE="$site" KB_DOMAIN="$domain" php << 'PHP'
+<?php
+$site = (string) getenv('KB_SITE');
+$domain = (string) getenv('KB_DOMAIN');
+if (!preg_match('/^[a-z0-9.-]+$/', $domain) || strpos($domain, '..') !== false) {
+    fwrite(STDERR, "invalid domain\n");
+    exit(1);
+}
+$body = file_get_contents($site);
+if (!is_string($body) || $body === '') {
+    fwrite(STDERR, "cannot read site lua\n");
+    exit(1);
+}
+$needle = "function handle(r)\n";
+$pos = strpos($body, $needle);
+if ($pos === false) {
+    fwrite(STDERR, "handle() missing\n");
+    exit(1);
+}
+$pos += strlen($needle);
+$block = "    -- kb_waf_first\n"
+    . "    do\n"
+    . "        local waf_chunk = loadfile(\"/opt/killbot/lua/{$domain}-waf.lua\")\n"
+    . "        if waf_chunk then\n"
+    . "            local loaded = pcall(waf_chunk)\n"
+    . "            if loaded and type(waf_access) == \"function\" then\n"
+    . "                local ran, waf_result = pcall(waf_access, r)\n"
+    . "                if ran and waf_result ~= nil and waf_result ~= apache2.OK and waf_result ~= apache2.DECLINED then\n"
+    . "                    return waf_result\n"
+    . "                end\n"
+    . "            end\n"
+    . "        end\n"
+    . "    end\n\n";
+echo substr($body, 0, $pos) . $block . substr($body, $pos);
+exit(0);
+PHP
+)
+  if [ -z "$updated" ]; then
+    echo "cannot link waf lua" >&2
+    return 1
+  fi
+  printf '%s\n' "$updated" > "$site"
+  chmod 644 "$site"
+}
+
+out="/opt/killbot/lua/${domain}-waf.lua"
+if [ ! -f "$out" ]; then
+  echo "waf lua missing" >&2
+  exit 1
+fi
+body=$(sed -e "s/^local admin_on = .*/local admin_on = ${enable}/" "$out") || exit 1
+if ! printf '%s\n' "$body" | grep -Eq "^local admin_on = ${enable}$"; then
+  body=$(printf '%s\n' "$body" | sed "/^local admin_ips = .*/a local admin_on = ${enable}")
+fi
+printf '%s\n' "$body" > "$out"
+chmod 644 "$out"
+kb_link_waf_lua "$domain"
+echo Success
+WAF_HTTP_ADMIN_EOF
+chmod 755 /opt/killbot/sh/waf_http_admin.sh
+
 cat > /var/www/html/kb.php <<EOF
 <?php
 \$allowedIps = [    
@@ -5733,8 +7622,26 @@ function kb_sanitize(\$value) {
     }
     \$value = str_replace("\0", '', (string) \$value);
     \$value = preg_replace('/[\x00-\x1F\x7F]/', '', \$value);
-    \$value = preg_replace('/[^a-zA-Z0-9 .,:@_\/+\-=()\[\]#?&%]/', '', \$value);
+    \$value = preg_replace('/[^a-zA-Z0-9 .,:@_\/+\-=()\[\]#?&%\$]/', '', \$value);
     return \$value;
+}
+
+function kb_sanitize_dns_bots(\$value) {
+    \$value = str_replace("\0", '', (string) \$value);
+    \$value = str_replace(array("\r\n", "\r"), "\n", \$value);
+    \$lines = explode("\n", \$value);
+    \$out = array();
+    foreach (\$lines as \$line) {
+        \$line = trim(\$line);
+        if (\$line === '') {
+            continue;
+        }
+        if (!preg_match('/^[A-Za-z0-9._-]{1,100}\|[A-Za-z0-9._,-]{1,4000}\$/', \$line)) {
+            continue;
+        }
+        \$out[] = \$line;
+    }
+    return implode("\n", \$out);
 }
 
 \$remoteIp = \$_SERVER['REMOTE_ADDR'] ?? '';
@@ -5754,7 +7661,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "3.77"; 
+    echo "4.03";
     exit;
 }
 
@@ -5763,7 +7670,7 @@ if (is_file("/opt/killbot/settings.php")) {
     include "/opt/killbot/settings.php";
 }
 \$kb_config_locked = (\$kb_allow_install_sh === false || \$kb_allow_install_sh === 0 || \$kb_allow_install_sh === "0" || \$kb_allow_install_sh === "false");
-\$kb_readonly_types = array("v", "check_host", "health_check", "healf_check");
+\$kb_readonly_types = array("v", "check_host", "health_check", "healf_check", "access_log", "blocked_ips");
 if (\$kb_config_locked && !in_array(\$type, \$kb_readonly_types, true)) {
     echo "ERROR: server configuration via kb.php is disabled in /opt/killbot/settings.php (kb_allow_install_sh = false)";
     exit;
@@ -5778,7 +7685,18 @@ if (\$kb_config_locked && !in_array(\$type, \$kb_readonly_types, true)) {
 \$folder = kb_sanitize(\$_GET["folder"] ?? null);
 \$wlip = kb_sanitize(\$_GET["wlip"] ?? "") ?? "";
 \$wlua = kb_sanitize(\$_GET["wlua"] ?? "") ?? "";
-\$dns_bots_allowed = isset(\$_GET["dns_bots_allowed"]) ? kb_sanitize(base64_decode((string) \$_GET["dns_bots_allowed"])) : "";
+\$dns_bots_allowed = isset(\$_GET["dns_bots_allowed"]) ? kb_sanitize_dns_bots(base64_decode((string) \$_GET["dns_bots_allowed"])) : "";
+\$cv_b64 = isset(\$_GET["cv"]) ? preg_replace('/[^A-Za-z0-9+\/=]/', '', (string) \$_GET["cv"]) : "";
+\$cv_ok = "";
+if (\$cv_b64 !== "") {
+    \$cv_decoded = base64_decode(\$cv_b64, true);
+    if (\$cv_decoded !== false) {
+        \$cv_obj = json_decode(\$cv_decoded);
+        if (is_object(\$cv_obj) && (!empty(\$cv_obj->lua) || !empty(\$cv_obj->php) || !empty(\$cv_obj->apache))) {
+            \$cv_ok = \$cv_b64;
+        }
+    }
+}
 \$wlpath = kb_sanitize(\$_GET["wlpath"] ?? "") ?? "";
 \$t = kb_sanitize(\$_GET["t"] ?? null);
 \$le = kb_sanitize(\$_GET["le"] ?? "1");
@@ -5793,6 +7711,145 @@ if (\$kb_config_locked && !in_array(\$type, \$kb_readonly_types, true)) {
 
 if (!\$le) \$le = "0";
 if (!\$www) \$www = "0";
+
+if (\$type == "access_log") {
+    if (!\$domain) {
+        echo "no domain arg";
+        exit;
+    }
+    \$log_domain = strtolower((string) \$domain_no_www);
+    if (!preg_match('/^[a-z0-9.-]+\$/', \$log_domain) || strpos(\$log_domain, '..') !== false) {
+        echo "invalid domain";
+        exit;
+    }
+    \$log_kind = isset(\$_GET["log"]) ? (string) \$_GET["log"] : "";
+    \$log_suffix = ".access.log";
+    if (\$log_kind === "verified") {
+        \$log_suffix = ".verified.access.log";
+    } elseif (\$log_kind === "passed") {
+        \$log_suffix = ".passed.access.log";
+    } elseif (\$log_kind !== "") {
+        echo "invalid log";
+        exit;
+    }
+    \$log_file = "/var/log/apache2/" . \$log_domain . \$log_suffix;
+    if (!is_file(\$log_file) || !is_readable(\$log_file)) {
+        echo "no log";
+        exit;
+    }
+    \$cmd = sprintf('tail -n 1000 %s 2>/dev/null', escapeshellarg(\$log_file));
+    \$out = shell_exec(\$cmd);
+    echo (\$out === null || \$out === false) ? '' : \$out;
+    exit;
+}
+
+if (\$type == "blocked_ips") {
+    \$kb_ban_seconds = function (\$conf, \$default) {
+        if (!is_file(\$conf) || !is_readable(\$conf)) {
+            return \$default;
+        }
+        \$text = file_get_contents(\$conf);
+        if (!is_string(\$text) || !preg_match('/^BAN_TIME=([0-9]+)/m', \$text, \$m)) {
+            return \$default;
+        }
+        \$seconds = (int) \$m[1];
+        return \$seconds > 0 ? \$seconds : \$default;
+    };
+    \$kb_ban_collect = function (\$file, \$fallback, \$ban_seconds, \$with_mask) {
+        \$path = \$file;
+        if (!is_file(\$path) && is_file(\$fallback)) {
+            \$path = \$fallback;
+        }
+        if (!is_file(\$path)) {
+            return array('items' => array(), 'error' => '');
+        }
+        if (!is_readable(\$path)) {
+            return array('items' => array(), 'error' => 'cannot read ' . \$path);
+        }
+        \$lines = file(\$path, FILE_IGNORE_NEW_LINES);
+        if (!is_array(\$lines)) {
+            return array('items' => array(), 'error' => 'cannot read ' . \$path);
+        }
+        \$now = time();
+        \$items = array();
+        foreach (\$lines as \$line) {
+            \$line = trim(\$line);
+            if (\$line === '') {
+                continue;
+            }
+            \$parts = preg_split('/\s+/', \$line);
+            if (!is_array(\$parts) || count(\$parts) < 2 || !preg_match('/^[0-9]+\$/', \$parts[0])) {
+                continue;
+            }
+            \$until = (int) \$parts[0] + \$ban_seconds;
+            if (\$until <= \$now) {
+                continue;
+            }
+            \$addr = \$parts[1];
+            if (\$with_mask && isset(\$parts[2]) && \$parts[2] !== '' && \$parts[2] !== 'ip' && preg_match('/^[0-9]+\$/', \$parts[2])) {
+                \$addr .= '/' . \$parts[2];
+            }
+            if (!preg_match('/^[0-9.]+(\/[0-9]+)?\$/', \$addr)) {
+                continue;
+            }
+            if (!isset(\$items[\$addr]) || \$items[\$addr] < \$until) {
+                \$items[\$addr] = \$until;
+            }
+        }
+        \$out = array();
+        foreach (\$items as \$addr => \$until) {
+            \$out[] = array('ip' => \$addr, 'until' => \$until);
+        }
+        return array('items' => \$out, 'error' => '');
+    };
+    \$monitor_sec = \$kb_ban_seconds('/opt/killbot/f2b/subnet-monitor.conf', 3600);
+    \$probe_sec = \$kb_ban_seconds('/opt/killbot/f2b/scanner-probe.conf', 86400);
+    \$monitor = \$kb_ban_collect('/var/log/killbot/subnet_bans', '/tmp/subnet_bans', \$monitor_sec, true);
+    \$probe = \$kb_ban_collect('/var/log/killbot/scanner_probe_bans', '/tmp/scanner_probe_bans', \$probe_sec, false);
+    echo json_encode(array(
+        'ok' => 1,
+        'monitor' => \$monitor['items'],
+        'probe' => \$probe['items'],
+        'monitor_error' => \$monitor['error'],
+        'probe_error' => \$probe['error'],
+    ));
+    exit;
+}
+
+if (\$type == "waf_http_data" || \$type == "waf_http_enable") {
+    \$waf_domain = strtolower((string) \$domain_no_www);
+    if (!\$waf_domain || !preg_match('/^[a-z0-9.-]+\$/', \$waf_domain) || strpos(\$waf_domain, '..') !== false) {
+        echo "invalid domain";
+        exit;
+    }
+    \$cmd = "sudo /opt/killbot/install.sh -d " . escapeshellarg(\$waf_domain);
+    if (\$type == "waf_http_data") {
+        \$raw = isset(\$_GET["waf_http_data"]) ? (string) \$_GET["waf_http_data"] : "";
+        \$raw = preg_replace('/\s+/', '', \$raw);
+        if (\$raw === "" || !preg_match('/^[A-Za-z0-9+\/=]+\$/', \$raw)) {
+            echo "ERROR: bad waf_http_data";
+            exit;
+        }
+        \$cmd .= " -admindata " . escapeshellarg(\$raw);
+    } else {
+        \$waf_enable = (isset(\$_GET["enable"]) && (string) \$_GET["enable"] === "1") ? "1" : "0";
+        \$cmd .= " -admin " . escapeshellarg(\$waf_enable);
+    }
+    \$cmd .= " 2>&1";
+    \$output = array();
+    \$code = 0;
+    exec(\$cmd, \$output, \$code);
+    \$text = trim(implode("\n", \$output));
+    if (\$code !== 0 || stripos(\$text, "Success") === false) {
+        if (\$text === "") {
+            \$text = "install.sh failed";
+        }
+        echo "ERROR: " . \$text;
+        exit;
+    }
+    echo "Success";
+    exit;
+}
 
 if (\$type == "health_check" || \$type == "healf_check") {
     if (\$domain && \$ip && filter_var(\$ip, FILTER_VALIDATE_IP) && in_array(\$protocol, ['http', 'https'], true)) {
@@ -5850,114 +7907,6 @@ if (\$type == "check_host") {
 
     echo (\$http_code !== '') ? \$http_code : '0';
     exit;
-}
-
-// Create the directory if it does not exist
-\$settings_dir = "/opt/killbot/settings/{\$domain_no_www}";
-if (!is_dir(\$settings_dir)) {
-    mkdir(\$settings_dir, 0755, true);
-}
-
-// Path to the file that lists URLs with allowed IPs 
-\$urls_ip_file = \$settings_dir . "/official_allowed_ip_urls.txt";
-
-// Handle saving official_bots_urls
-if (\$domain && !empty(\$official_bots_urls)) {
-    
-    // Split URLs by comma and save each on its own line
-    \$urls = array_map('trim', explode(',', \$official_bots_urls));
-    
-    // Filter empty lines
-    \$urls = array_filter(\$urls, function(\$url) {
-        return !empty(\$url);
-    });
-    
-    // Save to the file (overwrite)
-    \$content = implode("\n", \$urls);
-    if (file_put_contents(\$urls_ip_file, \$content) !== false) {
-        echo "OK: URLs saved to " . \$urls_ip_file . "\n";
-        echo "Saved " . count(\$urls) . " URLs:\n";
-       // print_r(\$urls);
-
-        // Run in the background — PHP does not wait
-        \$log_file = '/var/log/killbot/official_allowed_ips_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', \$domain_no_www) . '.log';
-        \$cmd = sprintf(
-            'nohup /opt/killbot/official_allowed_ips.sh %s >> %s 2>&1 </dev/null &',
-            escapeshellarg(\$domain_no_www),
-            escapeshellarg(\$log_file)
-        );
-        exec(\$cmd);
-        echo "OK: parsing started in background (log: {\$log_file})\n";
-
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$urls_ip_file;
-    }
-}
-
-if (empty(\$official_bots_urls)){
-    if (file_exists(\$urls_ip_file)) {
-        if (unlink(\$urls_ip_file)) {
-            echo "File deleted successfully: \$urls_ip_file";
-        } else {
-            echo "Failed to delete file: \$urls_ip_file";
-        }
-    }
-}
-
-// Path to the file that lists forbidden URL paths (if a regulator requires blocking them)
-\$disallowed_paths_file = \$settings_dir . "/disallowed_paths.txt";
-
-if (\$domain && !empty(\$disallowed_paths)) {
-    
-    // Split paths by comma and save each on its own line
-    \$paths = array_map('trim', explode(',', \$disallowed_paths));
-    
-    // Filter empty lines
-    \$paths = array_filter(\$paths, function(\$path) {
-        return !empty(\$path);
-    });
-    
-    // Save to the file (overwrite)
-    \$content = implode("\n", \$paths);
-    if (file_put_contents(\$disallowed_paths_file, \$content) !== false) {
-        echo "OK: URLs saved to " . \$disallowed_paths_file . "\n";
-        echo "Saved " . count(\$paths) . " paths:\n";
-       // print_r(\$paths);       
-
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$disallowed_paths_file;
-    }
-}
-
-if (empty(\$disallowed_paths)){
-    if (file_exists(\$disallowed_paths_file)) {
-        if (unlink(\$disallowed_paths_file)) {
-            echo "File deleted successfully: \$disallowed_paths_file";
-        } else {
-            echo "Failed to delete file: \$disallowed_paths_filee";
-        }
-    }
-}
-
-\$dns_bots_allowed_file = \$settings_dir . "/dns_bots_allowed.txt";
-
-if (\$domain && !empty(\$dns_bots_allowed)) {
-    
-    if (file_put_contents(\$dns_bots_allowed_file, \$dns_bots_allowed) !== false) {
-        echo "OK: URLs saved to " . \$dns_bots_allowed_file . "\n";
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$dns_bots_allowed_file;
-    }
-}
-
-if (empty(\$dns_bots_allowed)){
-    if (file_exists(\$dns_bots_allowed_file)) {
-        if (unlink(\$dns_bots_allowed_file)) {
-            echo "File deleted successfully: \$dns_bots_allowed_file";
-        } else {
-            echo "Failed to delete file: \$dns_bots_allowed_filee";
-        }
-    }
 }
 
 if (\$type == "log_download" || \$type == "log_download_error"){
@@ -6032,6 +7981,7 @@ if (\$type == "install"){
     if (\$wlip)   \$command .= " -wlip " . escapeshellarg(\$wlip);
     if (\$wlua)   \$command .= " -wlua " . escapeshellarg(\$wlua);
     if (\$wlpath)   \$command .= " -wlpath " . escapeshellarg(\$wlpath);
+    if (\$cv_ok)  \$command .= " -cv " . escapeshellarg(\$cv_ok);
     if (\$t)      \$command .= " -t " . escapeshellarg(\$t);
     if (\$https)      \$command .= " -https " . escapeshellarg(\$https);
     \$command .= " -le " . escapeshellarg((string) \$le);
@@ -6042,6 +7992,117 @@ if (\$type == "install"){
 
 \$output = array();
 exec(\$command,\$output,\$return_var);
+
+if (\$type == "install") {
+
+// install.sh has already given these directories to www-data.
+\$settings_dir = "/opt/killbot/settings/{\$domain_no_www}";
+if (!is_dir(\$settings_dir)) {
+    mkdir(\$settings_dir, 0755, true);
+}
+
+\$urls_ip_file = \$settings_dir . "/official_allowed_ip_urls.txt";
+
+// Handle saving official_bots_urls
+if (\$domain && !empty(\$official_bots_urls)) {
+    
+    // Split URLs by comma and save each on its own line
+    \$urls = array_map('trim', explode(',', \$official_bots_urls));
+    
+    // Filter empty lines
+    \$urls = array_filter(\$urls, function(\$url) {
+        return !empty(\$url);
+    });
+    
+    // Save to the file (overwrite)
+    \$content = implode("\n", \$urls);
+    if (file_put_contents(\$urls_ip_file, \$content) !== false) {
+        echo "OK: URLs saved to " . \$urls_ip_file . "\n";
+        echo "Saved " . count(\$urls) . " URLs:\n";
+       // print_r(\$urls);
+
+        // Run in the background — PHP does not wait
+        \$log_file = '/var/log/killbot/official_allowed_ips_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', \$domain_no_www) . '.log';
+        \$cmd = sprintf(
+            'nohup /opt/killbot/official_allowed_ips.sh %s >> %s 2>&1 </dev/null &',
+            escapeshellarg(\$domain_no_www),
+            escapeshellarg(\$log_file)
+        );
+        exec(\$cmd);
+        echo "OK: parsing started in background (log: {\$log_file})\n";
+
+    } else {
+        echo "ERROR: Failed to save URLs to " . \$urls_ip_file . "\n";
+    }
+}
+
+if (empty(\$official_bots_urls)){
+    if (file_exists(\$urls_ip_file)) {
+        if (unlink(\$urls_ip_file)) {
+            echo "File deleted successfully: \$urls_ip_file";
+        } else {
+            echo "Failed to delete file: \$urls_ip_file";
+        }
+    }
+}
+
+// Path to the file that lists forbidden URL paths (if a regulator requires blocking them)
+\$disallowed_paths_file = \$settings_dir . "/disallowed_paths.txt";
+
+if (\$domain && !empty(\$disallowed_paths)) {
+    
+    // Split paths by comma and save each on its own line
+    \$paths = array_map('trim', explode(',', \$disallowed_paths));
+    
+    // Filter empty lines
+    \$paths = array_filter(\$paths, function(\$path) {
+        return !empty(\$path);
+    });
+    
+    // Save to the file (overwrite)
+    \$content = implode("\n", \$paths);
+    if (file_put_contents(\$disallowed_paths_file, \$content) !== false) {
+        echo "OK: URLs saved to " . \$disallowed_paths_file . "\n";
+        echo "Saved " . count(\$paths) . " paths:\n";
+       // print_r(\$paths);       
+
+    } else {
+        echo "ERROR: Failed to save URLs to " . \$disallowed_paths_file . "\n";
+    }
+}
+
+if (empty(\$disallowed_paths)){
+    if (file_exists(\$disallowed_paths_file)) {
+        if (unlink(\$disallowed_paths_file)) {
+            echo "File deleted successfully: \$disallowed_paths_file";
+        } else {
+            echo "Failed to delete file: \$disallowed_paths_filee";
+        }
+    }
+}
+
+\$dns_bots_allowed_file = \$settings_dir . "/dns_bots_allowed.txt";
+
+if (\$domain && !empty(\$dns_bots_allowed)) {
+    
+    if (file_put_contents(\$dns_bots_allowed_file, \$dns_bots_allowed) !== false) {
+        echo "OK: URLs saved to " . \$dns_bots_allowed_file . "\n";
+    } else {
+        echo "ERROR: Failed to save URLs to " . \$dns_bots_allowed_file . "\n";
+    }
+}
+
+if (empty(\$dns_bots_allowed)){
+    if (file_exists(\$dns_bots_allowed_file)) {
+        if (unlink(\$dns_bots_allowed_file)) {
+            echo "File deleted successfully: \$dns_bots_allowed_file";
+        } else {
+            echo "Failed to delete file: \$dns_bots_allowed_filee";
+        }
+    }
+}
+
+}
 
 print_r(\$output);
 ?>
@@ -6135,30 +8196,44 @@ SCRIPT_PATH="/opt/killbot/clean_up_unused_certs.sh"
 echo "# Clean unuser certs for KillBot
 0 0 * * 0 root $SCRIPT_PATH >> /var/log/killbot/clean_up_unused_certs.log
 #* * * * * root /opt/killbot/f2b/check_apache_and_block.sh>/var/log/killbot/check_apache_and_block.log
-* * * * * root /opt/killbot/f2b/subnet-monitor.sh run >> /var/log/killbot/subnet-monitor-cron-run.log
-30 */2 * * * root /opt/killbot/f2b/subnet-monitor.sh clear >> /var/log/killbot/subnet-monitor-cron-clear.log
-3 */3 * * * root /opt/killbot/f2b/unblock_traffic.sh >> /var/log/killbot/unblock_traffic.log
+# scanner-404.sh is not scheduled: 404 counts also match a search bot re-crawling removed pages
+# scanner-probe is paused while investigating server latency.
+#*/5 * * * * root /opt/killbot/f2b/scanner-probe.sh run >> /var/log/killbot/scanner-probe-cron-run.log
 0 0 * * * root /opt/killbot/official_allowed_ips.sh >> /var/log/killbot/official_allowed_ips.log 2>&1
-*/20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-apache-20min.status /etc/logrotate.d/apache2
-*/20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-nginx-20min.status /etc/logrotate.d/nginx
+*/5 * * * * www-data /usr/bin/find /run/killbot/rdns -maxdepth 1 -type f -mmin +10 -delete
 0 2 * * 0 root rm -rf /var/log/killbot/*
 * * * * * root /opt/killbot/check_killbot_reverse_proxy.sh >> /var/log/killbot/check_killbot_reverse_proxy.log 2>&1
 # Reload nginx/apache after Let's Encrypt cert files are replaced on the LE server
 15 3 * * 3,6 root /etc/init.d/kb reload >> /var/log/killbot/kb-reload.log 2>&1
-# Off by default: backup_send.sh uploads to backups.killbot.ru. Uncomment if you want that.
-#40 3 * * * root /opt/killbot/backup_send.sh >> /var/log/killbot/backup-send.log 2>&1
 " | sudo tee "$CRON_FILE" > /dev/null
+
+sudo tee /etc/cron.d/killbot-common >/dev/null <<'KB_COMMON_CRON'
+# Shared KillBot and solver maintenance
+* * * * * root /opt/killbot/f2b/subnet-monitor.sh run >> /var/log/killbot/subnet-monitor-cron-run.log
+30 */2 * * * root /opt/killbot/f2b/subnet-monitor.sh clear >> /var/log/killbot/subnet-monitor-cron-clear.log
+3 */3 * * * root /opt/killbot/f2b/unblock_all_countries.sh >> /var/log/killbot/unblock_all_countries.log
+*/20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-apache-20min.status /etc/logrotate.d/apache2
+*/20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-nginx-20min.status /etc/logrotate.d/nginx
+KB_COMMON_CRON
 
 # flush iptables if any subnets were blocked
 if [ -f /opt/killbot/f2b/subnet-monitor.sh ]; then
   chmod +x /opt/killbot/f2b/subnet-monitor.sh 2>/dev/null || true
   bash /opt/killbot/f2b/subnet-monitor.sh clear || true
 fi
+if [ -f /opt/killbot/f2b/scanner-404.sh ]; then
+  chmod +x /opt/killbot/f2b/scanner-404.sh 2>/dev/null || true
+  bash /opt/killbot/f2b/scanner-404.sh clear || true
+fi
+if [ -f /opt/killbot/f2b/scanner-probe.sh ]; then
+  chmod +x /opt/killbot/f2b/scanner-probe.sh 2>/dev/null || true
+  bash /opt/killbot/f2b/scanner-probe.sh clear || true
+fi
 
 # unblock traffic if anything is still blocked
-if [ -f /opt/killbot/f2b/unblock_traffic.sh ]; then
-  chmod +x /opt/killbot/f2b/unblock_traffic.sh 2>/dev/null || true
-  bash /opt/killbot/f2b/unblock_traffic.sh || true
+if [ -f /opt/killbot/f2b/unblock_all_countries.sh ]; then
+  chmod +x /opt/killbot/f2b/unblock_all_countries.sh 2>/dev/null || true
+  bash /opt/killbot/f2b/unblock_all_countries.sh || true
 fi
 
 echo "KillBot cron file: $CRON_FILE"
