@@ -154,7 +154,7 @@ kb_php_upstream_from_deb() {
 }
 
 kb_php_candidate_version() {
-    apt-cache policy "libapache2-mod-php${1}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}'
+    LC_ALL=C apt-cache policy "libapache2-mod-php${1}" 2>/dev/null | awk '$1 == "Candidate:" {print $2; exit}'
 }
 
 # Ondrej publishes jammy/noble only. Interim Ubuntu (plucky, questing, …)
@@ -588,7 +588,7 @@ kb_nginx_install_pkg() {
                 best="$debver"
             fi
         fi
-    done < <(apt-cache madison nginx 2>/dev/null | awk '{print $3}')
+    done < <(apt-cache madison nginx 2>/dev/null | awk '$5 ~ /^https:\/\/nginx\.org\/packages\/ubuntu\/?$/ {print $3}')
     if [ -z "$best" ]; then
         echo "ERROR: nginx.org has no nginx package >= ${KB_NGINX_MIN}." >&2
         apt-cache madison nginx >&2 || true
@@ -601,6 +601,26 @@ kb_nginx_install_pkg() {
         install "nginx=${best}"
 }
 
+kb_check_nginx_package_origin() {
+    local installed version
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' nginx 2>/dev/null || true)
+    if [[ "$installed" == "installed "* ]]; then
+        version="${installed#installed }"
+        if apt-cache madison nginx | awk -v version="$version" '
+            $3 == version && $5 ~ /^https?:\/\/(([a-z0-9-]+\.)*archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com|nginx\.org)\// { found = 1 }
+            END { exit !found }
+        '; then
+            return 0
+        fi
+    elif ! command -v nginx >/dev/null 2>&1; then
+        return 0
+    fi
+
+    echo "ERROR: Installed nginx (${version:-unmanaged}) is not available from a recognized Ubuntu or nginx.org repository." >&2
+    echo "Update nginx manually using your package provider, then run kb_install.sh again." >&2
+    return 1
+}
+
 kb_install_current_nginx() {
     local ver
     ver="$(kb_nginx_version)"
@@ -610,6 +630,7 @@ kb_install_current_nginx() {
         return 0
     fi
 
+    kb_check_nginx_package_origin || return 1
     echo "nginx ${ver:-not installed} is below ${KB_NGINX_MIN}. Installing official stable from nginx.org..."
     kb_enable_nginx_official_repo
     kb_nginx_install_pkg
@@ -978,7 +999,7 @@ add_if_missing "client_max_body_size" "client_max_body_size 256M;"
 add_if_missing "charset" "charset off;"
 add_if_missing "proxy_buffer_size" "proxy_buffer_size 128k;"
 add_if_missing "proxy_buffers" "proxy_buffers 8 256k;"
-#add_if_missing "proxy_busy_buffers_size" "proxy_busy_buffers_size 64k;"
+# Let nginx derive proxy_busy_buffers_size from the effective buffers in each scope.
 
 add_if_missing "map_hash_bucket_size" "map_hash_bucket_size 64;"
 add_if_missing "map_hash_max_size" "map_hash_max_size 4096;"
@@ -1112,7 +1133,7 @@ kb_write_block_hidden_files_snippet
 add_if_missing 'limit_req zone=per_host' 'limit_req zone=per_host burst=150 nodelay;'
 add_if_missing 'limit_req_zone "\$host"' 'limit_req_zone "\$host" zone=per_host:40m rate=500r/s;'
 
-add_if_missing 'limit_req zone=per_url' 'limit_req zone=per_url burst=50 nodelay;'
+add_if_missing 'limit_req zone=per_url' 'limit_req zone=per_url burst=150 nodelay;'
 add_if_missing 'limit_req_zone "\$host\$uri"' 'limit_req_zone "\$host\$uri" zone=per_url:10m rate=200r/m;'
 
 
@@ -1823,7 +1844,7 @@ listen.owner = www-data
 listen.group = www-data
 listen.mode = 0660
 pm = ondemand
-pm.max_children = 4
+pm.max_children = 20
 pm.process_idle_timeout = 10s
 clear_env = no
 env[PATH] = /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -2925,7 +2946,6 @@ local function path_allowed(path)
     return false
 end
 
-local allowed_ips_cache = nil
 
 local function ipv4_to_number(ip)
     local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
@@ -2965,41 +2985,69 @@ local function ip_in_cidr(ip, cidr)
     return math.floor(ip_num / block_size) == math.floor(net_num / block_size)
 end
 
-local function load_allowed_prefixes(filename)
-    local prefixes = {}
-    local file = io.open(filename, "r")
-    if not file then
-        return prefixes
-    end
-
-    for line in file:lines() do
-        line = line:gsub("^%s+", ""):gsub("%s+$", "")
-        if line ~= "" and not line:match("^#") then
-            prefixes[#prefixes + 1] = line
-        end
-    end
-
-    file:close()
-    return prefixes
-end
-
-local function is_ip_in_allowed_url(ip, host)
+local function is_ip_in_allowed_url(ip)
     if not ip or ip == "" then
         return false
     end
 
-    local allowed_file = "/opt/killbot/settings/kb_domain/official_allowed_ips_genetated.txt"
-
-    if not allowed_ips_cache then
-        allowed_ips_cache = load_allowed_prefixes(allowed_file)
+    local file = io.open("/opt/killbot/settings/kb_domain/official_allowed_ips_genetated.txt", "r")
+    if not file then
+        return false
     end
 
-    for i = 1, #allowed_ips_cache do
-        if ip_in_cidr(ip, allowed_ips_cache[i]) then
+    for line in file:lines() do
+        local prefix = line:match("^%s*(.-)%s*$")
+        if ip_in_cidr(ip, prefix) then
+            file:close()
             return true
         end
     end
 
+    file:close()
+    return false
+end
+
+local function is_ip_in_subnet_monitor_whitelist(ip)
+    local ip_num = ipv4_to_number(ip)
+    if not ip_num then
+        return false
+    end
+
+    local config = io.open("/opt/killbot/f2b/subnet-monitor.conf", "r")
+    if not config then
+        return false
+    end
+
+    local enabled = false
+    for line in config:lines() do
+        local setting = line:match("^%s*ALLOW_SITE_BYPASS%s*=%s*([^#]*)")
+        if setting then
+            enabled = setting:match("^1%s*$") ~= nil
+        end
+    end
+    config:close()
+    if not enabled then
+        return false
+    end
+
+    local whitelist = io.open("/opt/killbot/f2b/subnet-monitor-whitelist.conf", "r")
+    if not whitelist then
+        return false
+    end
+
+    for line in whitelist:lines() do
+        local entry = line:match("^%s*([^#]-)%s*#") or line:match("^%s*(.-)%s*$")
+        local first, last = entry:match("^([%d%.]+)%-([%d%.]+)$")
+        local first_ip = first and ipv4_to_number(first)
+        local last_ip = last and ipv4_to_number(last)
+        if ipv4_to_number(entry) == ip_num or ip_in_cidr(ip, entry) or
+            (first_ip and last_ip and first_ip <= ip_num and ip_num <= last_ip) then
+            whitelist:close()
+            return true
+        end
+    end
+
+    whitelist:close()
     return false
 end
 
@@ -3125,6 +3173,11 @@ local function log_passed(r, reason)
 end
 
 function handle(r)
+    local disabled = io.open("/opt/killbot/lua/kb_domain.disabled", "r")
+    if disabled then
+        disabled:close()
+        return apache2.DECLINED
+    end
     -- kb_waf_first
     do
         local waf_chunk = loadfile("/opt/killbot/lua/kb_domain-waf.lua")
@@ -3172,8 +3225,13 @@ function handle(r)
         return apache2.DONE
     end
 
-    if is_ip_in_allowed_url(remote_addr, http_host) then
+    if is_ip_in_allowed_url(remote_addr) then
         log_passed(r, "ip_official_whitelist")
+        return apache2.DECLINED
+    end
+
+    if is_ip_in_subnet_monitor_whitelist(remote_addr) then
+        log_passed(r, "ip_subnet_monitor_whitelist")
         return apache2.DECLINED
     end
 
@@ -3593,7 +3651,7 @@ else
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;'
 fi
 
-nginXConfigFile="/etc/nginx/sites-available/\$domain.conf"
+nginXConfigFile="\${KB_NGINX_OUTPUT:-/etc/nginx/sites-available/\$domain.conf}"
 
 nginXconfigContent="server {
     listen 80;
@@ -3721,7 +3779,7 @@ nginXconfigContent+="proxy_http_version 1.1;
 }"
 
 #create or rewrite
-echo -e "\$nginXconfigContent" | sudo tee "\$nginXConfigFile" > /dev/null
+echo -e "\$nginXconfigContent" | sudo tee "\$nginXConfigFile" > /dev/null || exit 1
 
 configFile="/etc/apache2/sites-available/\$domain-killbot.conf"
 
@@ -3830,6 +3888,7 @@ configContent="<VirtualHost 127.0.0.1:8443>
     RewriteCond %{HTTP_COOKIE} (^|;\s*)kbSession=([^;]+) [NC]
     RewriteRule ^ - [E=KBSESSION:%2]
 
+    RewriteCond /opt/killbot/lua/\$domain.disabled !-f
     RewriteCond %{ENV:KBCHECK} ^Expired\$
     RewriteRule ^(.*)\$ /opt/killbot/html/Expired.html [L]
 
@@ -4441,6 +4500,31 @@ check_apache_config() {
     fi
 }
 
+# Site commands only enable, disable or remove nginx vhost entries.
+nginx_enabled_sites_hash() (
+    set -o pipefail
+    find /etc/nginx/sites-enabled -maxdepth 1 -mindepth 1 -printf '%f\t%y\t%l\n' |
+        LC_ALL=C sort | sha256sum
+)
+
+kb_reload_site_service() {
+    local service_name="\$1"
+    if service "\$service_name" reload; then
+        printf -v "\${service_name}_reload" '%s' reloaded
+    else
+        printf -v "\${service_name}_reload" '%s' failed
+        return 1
+    fi
+}
+
+reload_nginx_if_sites_changed() {
+    local after
+    after=\$(nginx_enabled_sites_hash) || return 1
+    if [ "\$1" != "\$after" ]; then
+        nginx -t && kb_reload_site_service nginx
+    fi
+}
+
 # Function to delete killbot certificate
 cert_del() {
     local domain=\$1
@@ -4457,7 +4541,13 @@ cert_del() {
 
     check_apache_config
 
-    "\$KILLBOT_CERT_DELETE_SCRIPT" "\$domain" || exit 1
+    "\$KILLBOT_CERT_DELETE_SCRIPT" "\$domain" do_not_reload || exit 1
+    if apache2ctl configtest; then
+        kb_reload_site_service apache2 || true
+    fi
+    if command -v nginx >/dev/null 2>&1; then
+        kb_reload_site_service nginx || return 1
+    fi
     echo "Certificate deleted for domain \$domain."
 }
 
@@ -4585,23 +4675,42 @@ disable_domain_sites() {
 # kb a2dissite {domain.ru}
 a2dissite_domain() {
     local domain=\$1
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
     local standard_conf="\$domain.conf"
     local killbot_conf="\$domain-killbot.conf"
 
     # check syntax first
-    check_apache_config
+    apache2ctl configtest || return 1
 
     disable_domain_sites "\$domain"
 
     # Reload Apache
-    service apache2 reload
-    service nginx reload
+    kb_reload_site_service apache2 || return 1
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
     echo "Apache and nginx disabled for domain \$domain (both \$standard_conf and \$killbot_conf). Apache reloaded."
+}
+
+# Older installations still need to switch vhosts until the site is regenerated.
+kb_can_toggle_lua() {
+    local domain="\$1"
+    [[ -f "\$APACHE_CONF_DIR/\$domain-killbot.conf" &&
+       ! -e "/etc/apache2/sites-enabled/\$domain.conf" &&
+       ! -L "/etc/apache2/sites-enabled/\$domain.conf" ]] &&
+        grep -Fq "RewriteCond /opt/killbot/lua/\$domain.disabled !-f" "\$APACHE_CONF_DIR/\$domain-killbot.conf" &&
+        grep -Fq "io.open(\"/opt/killbot/lua/\$domain.disabled\"" "/opt/killbot/lua/\$domain.lua"
 }
 
 # Function to enable killbot screen configuration
 ensite() {
     local domain=\$1
+    if [[ -f "/etc/apache2/sites-enabled/\$domain-killbot.conf" ]] && kb_can_toggle_lua "\$domain"; then
+        rm -f -- "/opt/killbot/lua/\$domain.disabled" || return 1
+        echo "KillBot screen enabled for \$domain."
+        return 0
+    fi
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
     local opt=\$2
     local killbot_conf="\$domain-killbot.conf"
     local standard_conf="\$domain.conf"    
@@ -4616,6 +4725,7 @@ ensite() {
 
     # Enable the killbot verification page configuration
     a2ensite "\$killbot_conf" > /dev/null 2>&1
+    rm -f -- "/opt/killbot/lua/\$domain.disabled" || return 1
 
     rm -f "/etc/nginx/sites-enabled/\$standard_conf.conf"
     ln -sf "/etc/nginx/sites-available/\$standard_conf" "/etc/nginx/sites-enabled/\$standard_conf"
@@ -4625,17 +4735,24 @@ ensite() {
     # Enable the killbot screen configuration
     echo "Killbot verification page for domain \$domain has been enabled."
     
-    check_apache_config
+    apache2ctl configtest || return 1
 
     # Restart Apache to apply changes
-    service apache2 reload
-    service nginx reload
+    kb_reload_site_service apache2 || return 1
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
     
 }
 
 # Function to disable killbot screen configuration
 dissite() {
     local domain=\$1
+    if kb_can_toggle_lua "\$domain"; then
+        command install -m 0644 /dev/null "/opt/killbot/lua/\$domain.disabled" || return 1
+        echo "KillBot screen disabled for \$domain."
+        return 0
+    fi
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
     local killbot_conf="\$domain-killbot.conf"
     local standard_conf="\$domain.conf"
     
@@ -4653,11 +4770,11 @@ dissite() {
 
     disable_reverse_proxy_nginx "\$domain"
 
-    check_apache_config
+    apache2ctl configtest || return 1
 
     # Restart Apache to apply changes
-    service apache2 reload
-    service nginx reload
+    kb_reload_site_service apache2 || return 1
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
     echo "Killbot screen for domain \$domain has been disabled."
 }
 
@@ -4688,6 +4805,8 @@ install() {
 # kb remove {domain.ru} — fully remove the domain
 remove_domain() {
     local domain=\$1
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
 
     if [ -z "\$domain" ]; then
         echo "Usage: \$0 remove domain"
@@ -4729,13 +4848,12 @@ remove_domain() {
         echo "Removed: /opt/killbot/ssl/\${domain}"
     fi
 
+    rm -f -- "/opt/killbot/lua/\$domain.disabled"
     if apache2ctl configtest >/dev/null 2>&1; then
-        service apache2 reload
+        kb_reload_site_service apache2
     fi
 
-    if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
-        service nginx reload
-    fi
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
 
     echo "Domain \$domain removed."
 }
@@ -5030,6 +5148,21 @@ stop() {
     return 0
 }
 
+kb_log_site_action() {
+    printf '%s kb pid=%s action=%s domain=%s %s\n' \
+        "\$(date '+%F %T')" "\$\$" "\$1" "\$2" "\$3" \
+        >> /var/log/killbot/install_debug.log || true
+}
+
+kb_run_site_action() (
+    local action="\$1" domain="\$2" handler="\$3" rc
+    local apache2_reload=skipped nginx_reload=skipped
+    shift 3
+    kb_log_site_action "\$action" "\$domain" start
+    trap 'rc=\$?; kb_log_site_action "\$action" "\$domain" "exit_code=\$rc apache2=\$apache2_reload nginx=\$nginx_reload"' EXIT
+    "\$handler" "\$domain" "\$@"
+)
+
 # Command handling
 case "\$1" in
     reload)
@@ -5044,23 +5177,23 @@ case "\$1" in
         fi
         kb_require_domain "\$2"
         kb_require_ensite_opt "\$3"
-        ensite "\$2" "\$3"
+        kb_run_site_action ensite "\$2" ensite "\$3"
         ;;
     dissite)
         kb_require_one_domain "\$@"
-        dissite "\$2"
+        kb_run_site_action dissite "\$2" dissite
         ;;
     cert_del)
         kb_require_one_domain "\$@"
-        cert_del "\$2"
+        kb_run_site_action cert_del "\$2" cert_del
         ;;
     a2dissite)
         kb_require_one_domain "\$@"
-        a2dissite_domain "\$2"
+        kb_run_site_action a2dissite "\$2" a2dissite_domain
         ;;
     remove)
         kb_require_one_domain "\$@"
-        remove_domain "\$2"
+        kb_run_site_action remove "\$2" remove_domain
         ;;
     status|check)
         kb_require_no_args "\$@"
@@ -5295,9 +5428,10 @@ kb_install_valid_cdn() {
 
 kb_install_valid_path_item() {
     local p="\$1"
+    local max_length="\${2:-256}"
     local path q
     [ -z "\$p" ] && return 1
-    [ "\${#p}" -gt 256 ] && return 1
+    [ "\${#p}" -gt "\$max_length" ] && return 1
     case "\$p" in
         //*|*/../*|*/..|../*|..) return 1 ;;
     esac
@@ -5320,9 +5454,11 @@ kb_install_valid_path_item() {
 kb_install_valid_csv() {
     local list="\$1"
     local kind="\$2"
+    local max_list_length="\${3:-8192}"
+    local max_path_length="\${4:-256}"
     local item
     [ -z "\$list" ] && return 0
-    [ "\${#list}" -gt 8192 ] && return 1
+    [ "\${#list}" -gt "\$max_list_length" ] && return 1
     case "\$list" in
         ,*|*,|*,,*) return 1 ;;
     esac
@@ -5339,7 +5475,7 @@ kb_install_valid_csv() {
                 [[ "\$item" =~ ^[A-Za-z0-9._-]+\$ ]] || return 1
                 ;;
             path)
-                kb_install_valid_path_item "\$item" || return 1
+                kb_install_valid_path_item "\$item" "\$max_path_length" || return 1
                 ;;
             *)
                 return 1
@@ -5506,7 +5642,8 @@ if ! kb_install_valid_csv "\$wlua" ua; then
     echo "Invalid -wlua value." >&2
     exit 1
 fi
-if ! kb_install_valid_csv "\$wlpath" path; then
+# Match the byte limits in the website's exclusion-path form.
+if ! LC_ALL=C kb_install_valid_csv "\$wlpath" path 65536 512; then
     echo "Invalid -wlpath value." >&2
     exit 1
 fi
@@ -5539,11 +5676,11 @@ chmod 775 "/opt/killbot/settings/\${domain_without_www}"
 FILE1="/etc/apache2/sites-enabled/\$domain_without_www-killbot.conf"
 FILE2="/etc/apache2/sites-enabled/\$domain_without_www.conf"
 FILE3="/etc/nginx/sites-enabled/\$domain_without_www.conf"
+APPLIED_CONFIG_DIR="/run/killbot/applied-config"
+install -d -o root -g root -m 0755 "\$APPLIED_CONFIG_DIR" || exit 1
 
 get_apache_hash() {
-    H1=\$(md5sum "\$FILE1" 2>/dev/null | awk '{print \$1}' || echo "\$FILE1")
-    H2=\$(md5sum "\$FILE2" 2>/dev/null | awk '{print \$1}' || echo "\$FILE2")
-    echo "\${H1}\${H2}" | md5sum | awk '{print \$1}'
+    { md5sum "\$FILE1" "\$FILE2" 2>/dev/null || true; } | md5sum | awk '{print \$1}'
 }
 
 get_nginx_hash() {
@@ -5718,9 +5855,25 @@ resolved_ips=\$(dig @"\$DNSServer" +short "\$domain" A)
 
 #echo "Public server IP: \$SERVER_IP"
 
-certPath="/etc/letsencrypt/live/\$domain_without_www/fullchain.pem"
+local_cert_dir="/etc/letsencrypt/live/\$domain_without_www"
+custom_cert_dir="/opt/killbot/ssl/\$domain_without_www"
+custom_cert_enabled="1"
+if [[ -f "\$custom_cert_dir/enabled" ]]; then
+    custom_cert_enabled=\$(cat "\$custom_cert_dir/enabled" 2>/dev/null || echo "1")
+fi
 
-if [[ "\$le" -ne 0 && ! -f "/opt/killbot/ssl/\$domain_without_www/fullchain.pem" ]]; then
+use_custom_cert=0
+if [[ "\$custom_cert_enabled" != "0" && -s "\$custom_cert_dir/fullchain.pem" && -s "\$custom_cert_dir/privkey.pem" ]]; then
+    use_custom_cert=1
+fi
+
+need_le_cert=0
+if [[ "\$le" -ne 0 && "\$use_custom_cert" -eq 0 ]] && \
+   [[ ! -s "\$local_cert_dir/fullchain.pem" || ! -s "\$local_cert_dir/privkey.pem" ]]; then
+    need_le_cert=1
+fi
+
+if [[ "\$need_le_cert" -eq 1 ]]; then
     # Check that SERVER_IP is present in at least one IP list
     if ! echo "\$resolved_ips" | grep -Fxq "\$SERVER_IP" && \
        ! echo "\$ip_without_www_list" | grep -Fxq "\$SERVER_IP" && \
@@ -5769,7 +5922,7 @@ fi
 SSLCertificateFile="/etc/letsencrypt/live/\$domain_without_www/fullchain.pem"
 SSLCertificateKeyFile="/etc/letsencrypt/live/\$domain_without_www/privkey.pem"
 
-if [[ ! -f "\$certPath" && "\$le" -ne 0 && ! -f "/opt/killbot/ssl/\$domain_without_www/fullchain.pem" ]]; then
+if [[ "\$need_le_cert" -eq 1 ]]; then
 
    echo "Obtaining letsencrypt certificate...."
 
@@ -5926,20 +6079,14 @@ if [[ "\$le" -eq 0 ]]; then
     SSLCertificateKeyFile="/etc/apache2/ssl/\$domain_without_www-selfsigned.key"
 fi
 
-# Check is sert is on: (enabled != 0)
-enabled_file="/opt/killbot/ssl/\$domain_without_www/enabled"
-enabled_value="1"
-if [[ -f "\$enabled_file" ]]; then
-    enabled_value=\$(cat "\$enabled_file" 2>/dev/null || echo "1")
-fi
-if [[ "\$enabled_value" != "0" ]]; then
-    if [[ -f "/opt/killbot/ssl/\$domain_without_www/privkey.pem" ]]; then
-      SSLCertificateFile="/opt/killbot/ssl/\$domain_without_www/fullchain.pem"
-      SSLCertificateKeyFile="/opt/killbot/ssl/\$domain_without_www/privkey.pem"
-      echo "Custom SSL certificate is used!"
-
-        # Delete the Let's Encrypt certificate without a prompt
-        certbot delete --cert-name "\$domain_without_www" --non-interactive
+if [[ "\$use_custom_cert" -eq 1 ]]; then
+    SSLCertificateFile="\$custom_cert_dir/fullchain.pem"
+    SSLCertificateKeyFile="\$custom_cert_dir/privkey.pem"
+    echo "Custom SSL certificate is used!"
+    if [[ -f "\$local_cert_dir/fullchain.pem" || -f "\$local_cert_dir/privkey.pem" ]]; then
+        if ! certbot delete --cert-name "\$domain_without_www" --non-interactive >/dev/null 2>&1; then
+            echo "Warning: Could not remove the old Let's Encrypt certificate for \$domain_without_www. Cleanup will be retried on the next save."
+        fi
     fi
 fi
 
@@ -6005,12 +6152,15 @@ lua_paths=\$(make_lua_array "allowed_paths" "\$wlpath")
 lua_ips=\$(make_lua_array "allowed_ips" "\$wlip")
 
 subdomain_alias=""
+enable_proxy_vhosts=0
 if is_wildcard_cert "\$SSLCertificateFile"; then
     subdomain_alias="ServerAlias *.\$domain_without_www"
+    enable_proxy_vhosts=1
     echo "Wildcard certificate detected: \$SSLCertificateFile. Configuring Apache for all subdomains"
 
     log_file="/var/log/killbot/setup_killbot_reverse_proxy_\$(echo "\$domain_without_www" | sed 's/[^a-zA-Z0-9._-]/_/g').log"
-    nohup /opt/killbot/setup_killbot_reverse_proxy.sh "\$domain_without_www" -y >> "\$log_file" 2>&1 </dev/null &
+    KB_REVERSE_PROXY_CERT="\$SSLCertificateFile" KB_REVERSE_PROXY_KEY="\$SSLCertificateKeyFile" KB_REVERSE_PROXY_SERVER_IP="\$SERVER_IP" \
+        nohup /opt/killbot/setup_killbot_reverse_proxy.sh "\$domain_without_www" -y >> "\$log_file" 2>&1 </dev/null &
     echo "OK: setup_killbot_reverse_proxy started in background (log: \$log_file)"
 else
     echo "Wildcard certificate not detected. Removing killbot_revers files for \$domain_without_www"
@@ -6083,19 +6233,16 @@ kb_prepare_visit_log "/var/log/apache2/\${domain_without_www}.passed.access.log"
 
 #Updating apache443-killbot.sh
 sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*apache_script\*\*\*|\$apache_script|g" -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443-killbot.sh > /opt/killbot/sh/\$domain_without_www-killbot.sh
-sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443.sh > /opt/killbot/sh/\$domain_without_www.sh
 
 #Disable SSL if the domain does not have "www"
 # * must be escaped: sed treats it as "repeat", so ***www_ssl_on*** would stay in the file.
 if [[ "\$ip_without_www_list" == "\$ip_with_www_list" && -n "\$ip_without_www_list" ]]; then
     sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www-killbot.sh
-    sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www.sh
 else
     sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www-killbot.sh
-    sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www.sh
 fi
 
-sudo chmod +x /opt/killbot/sh/\$domain_without_www-killbot.sh /opt/killbot/sh/\$domain_without_www.sh
+sudo chmod +x /opt/killbot/sh/\$domain_without_www-killbot.sh
 
 #Determine the primary mirror based on the www variable
 if [ "\$www" -eq 0 ]; then
@@ -6106,42 +6253,96 @@ else
     secondary_domain="\$domain_without_www"
 fi
 
+kb_append_proxy_vhosts() {
+    local line backend proxy n=0
+    [[ -r /opt/killbot/killbot_revers ]] || return 0
+    while IFS= read -r line || [[ -n "\$line" ]]; do
+        line="\${line%%#*}"
+        line="\${line//[[:space:]]/}"
+        case "\$line" in
+            https://*|http://*) ;;
+            *:*) line="\${line#*:}" ;;
+        esac
+        backend="\${line#https://}"
+        backend="\${backend#http://}"
+        backend="\${backend%%/*}"
+        backend="\${backend,,}"
+        [[ "\$backend" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\$ ]] || continue
+        n=\$((n + 1))
+        proxy="r\$n.\$domain_without_www"
+        printf '
+# %s -> https://%s
+server {
+    listen 80;
+    server_name %s;
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name %s;
+    ssl_certificate %s;
+    ssl_certificate_key %s;
+    location / {
+        proxy_pass https://%s;
+        proxy_ssl_server_name on;
+        proxy_ssl_name %s;
+        proxy_ssl_verify off;
+        proxy_set_header Host %s;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+' "\$proxy" "\$backend" "\$proxy" "\$proxy" "\$SSLCertificateFile" "\$SSLCertificateKeyFile" \
+          "\$backend" "\$backend" "\$backend" || return 1
+        if [[ "\$n" -ge 6 ]]; then break; fi
+    done < /opt/killbot/killbot_revers
+}
+
 # Creating an Apache configuration file with KillBot support so that the site opens through the KillBot verification screen.
-output=\$(/opt/killbot/sh/\$domain_without_www-killbot.sh "\$domain_without_www" "\$main_domain" "\$secondary_domain" "\$backend_ip" "\$wlua" "\$wlpath" "\$wlip" "\$cdn_static" "\$cdn_domain" "\$cdn_paths" "\$https")
+nginx_stage=\$(mktemp "/etc/nginx/sites-available/\$domain_without_www.conf.XXXXXXXX") || exit 1
+if ! output=\$(KB_NGINX_OUTPUT="\$nginx_stage" /opt/killbot/sh/\$domain_without_www-killbot.sh "\$domain_without_www" "\$main_domain" "\$secondary_domain" "\$backend_ip" "\$wlua" "\$wlpath" "\$wlip" "\$cdn_static" "\$cdn_domain" "\$cdn_paths" "\$https"); then
+    rm -f -- "\$nginx_stage"
+    echo "\$output" >&2
+    exit 1
+fi
 
 if echo "\$output" | grep -q "created"; then
     echo "The Apache file with the KillBot screen on port 443 has been created."
 else
+    rm -f -- "\$nginx_stage"
     echo "Error: There is no confirmation of file creation in the script output."
     echo "Script output: \$output"
     exit 1
 fi
 
-# Creating an Apache configuration file without KillBot support - simple proxying.
-#output=\$(/opt/killbot/apache443.sh "\$domain_without_www" "\$backend_ip" "\$folder")
-output=\$(/opt/killbot/sh/\$domain_without_www.sh "\$domain_without_www" "\$main_domain" "\$secondary_domain" "\$backend_ip" "\$https")
-
-
-if echo "\$output" | grep -q "created"; then
-    echo "The Apache file without KillBot on port 443 has been created."
+if [[ "\$enable_proxy_vhosts" -eq 1 ]]; then
+    kb_append_proxy_vhosts >> "\$nginx_stage" || { rm -f -- "\$nginx_stage"; exit 1; }
+fi
+nginx_target="/etc/nginx/sites-available/\$domain_without_www.conf"
+if cmp -s "\$nginx_stage" "\$nginx_target"; then
+    rm -f -- "\$nginx_stage"
 else
-    echo "Error: There is no confirmation of file creation in the script output."
-    echo "Script output: \$output"
-    exit 1
+    chmod 644 "\$nginx_stage" && mv -fT -- "\$nginx_stage" "\$nginx_target" || exit 1
 fi
 
-# Disable SSL if the domain does not have www.
-# Same escaped pattern as above: an unescaped * does not match the placeholder.
-if [[ "\$ip_without_www_list" == "\$ip_with_www_list" && -n "\$ip_without_www_list" ]]; then
-    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" || exit 1
-else
-    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|\*\*\*www_ssl_on\*\*\*||g" || exit 1
-fi
+# Migrate separate KillBot proxy vhosts to the blocks in the site's main config.
+for proxy_index in {1..6}; do
+    proxy="r\$proxy_index.\$domain_without_www"
+    for old_conf in "000-\$proxy.conf" "\$proxy.conf"; do
+        legacy="/etc/nginx/sites-enabled/\$old_conf"
+        if grep -Fq "# \$proxy -> https://" "/etc/nginx/sites-available/\$old_conf" 2>/dev/null ||
+            { [[ "\$old_conf" == 000-* ]] && [[ -L "\$legacy" ]]; }; then
+            rm -f -- "\$legacy" "/etc/nginx/sites-available/\$old_conf" || exit 1
+        fi
+    done
+done
 
 if [ "\$backend_ip" != "localhost" ]; then
     echo "The Apache server for the site \$domain_without_www is configured as a reverse proxy to IP=\$backend_ip"
     kb_sed_file "/etc/apache2/sites-available/\$domain_without_www-killbot.conf" -e "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g"
-    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g"
 else
     echo "The Apache server for the site \$domain_without_www is configured to the localhost directory \$folder"
 fi
@@ -6167,7 +6368,7 @@ else
 fi
 
 sudo rm -f /etc/apache2/sites-enabled/\$domain_without_www-killbot.conf
-sudo rm -f /etc/apache2/sites-enabled/\$domain_without_www.conf
+sudo rm -f -- "\$FILE2" || exit 1
 sudo rm -f /etc/nginx/sites-enabled/\$domain_without_www.conf
 
 sudo a2dissite "\$domain_without_www"
@@ -6199,25 +6400,41 @@ fi
 NEW_APACHE_HASH=\$(get_apache_hash)
 NEW_NGINX_HASH=\$(get_nginx_hash)
 
-if [ "\$CURRENT_APACHE_HASH" != "\$NEW_APACHE_HASH" ]; then
-    echo "Reloading apache..."
-    if systemctl is-active --quiet apache2; then
-        kb_systemctl_retry reload apache2 || exit 1
-    else
-        kb_systemctl_retry start apache2 || exit 1
+# A previous run may have written the files and failed before reloading.
+# Record a hash only after systemd has accepted start or reload.
+kb_apply_service_config() {
+    local service="\$1" previous_hash="\$2" new_hash="\$3"
+    local state_file="\$APPLIED_CONFIG_DIR/\$domain_without_www.\$service"
+    local applied_hash="" action staged_state
+    if [ -f "\$state_file" ]; then
+        IFS= read -r applied_hash < "\$state_file" || return 1
     fi
-    echo "\$(date '+%F %T') install.sh reloaded apache: \$CURRENT_APACHE_HASH != \$NEW_APACHE_HASH" >> /var/log/killbot/install_debug.log || true
-fi
 
-if [ "\$CURRENT_NGINX_HASH" != "\$NEW_NGINX_HASH" ]; then
-    echo "Reloading nginx..."
-    if systemctl is-active --quiet nginx; then
-        kb_systemctl_retry reload nginx || exit 1
+    if systemctl is-active --quiet "\$service"; then
+        if [ "\$previous_hash" = "\$new_hash" ] && [ "\$applied_hash" = "\$new_hash" ]; then
+            return 0
+        fi
+        action=reload
     else
-        kb_systemctl_retry start nginx || exit 1
+        action=start
     fi
-    echo "\$(date '+%F %T') install.sh reloaded nginx: \$CURRENT_NGINX_HASH != \$NEW_NGINX_HASH" >> /var/log/killbot/install_debug.log || true
-fi
+
+    kb_systemctl_retry "\$action" "\$service" || return 1
+    staged_state=\$(mktemp "\${state_file}.XXXXXXXX") || return 1
+    if ! printf '%s
+' "\$new_hash" > "\$staged_state" ||
+        ! mv -fT -- "\$staged_state" "\$state_file"; then
+        rm -f -- "\$staged_state"
+        return 1
+    fi
+    echo "\$(date '+%F %T') install.sh applied \$service (\$action) domain=\$domain_without_www hash=\$new_hash" >> /var/log/killbot/install_debug.log || true
+}
+
+kb_apply_service_config apache2 "\$CURRENT_APACHE_HASH" "\$NEW_APACHE_HASH" || exit 1
+kb_apply_service_config nginx "\$CURRENT_NGINX_HASH" "\$NEW_NGINX_HASH" || exit 1
+
+# Remove the retired Apache vhost only after the new configuration is applied.
+sudo rm -f -- "/etc/apache2/sites-available/\$domain_without_www.conf" || exit 1
 
 if [ "\$backend_ip" != "localhost" ]; then
     POSTROUTING_FILE="/opt/killbot/postrouting.txt"
@@ -6230,6 +6447,8 @@ if [ "\$backend_ip" != "localhost" ]; then
     fi
 fi
 
+
+rm -f -- "/opt/killbot/lua/\$domain_without_www.disabled" || exit 1
 
 if [ "\$backend_ip" != "localhost" ]; then
     echo "Success: Killbot configuration with verification page for domain \$domain_without_www is configured as a reverse proxy to IP=\$backend_ip"
@@ -6609,42 +6828,30 @@ fi
 
 NGINX_ROTATE_CONF="/etc/logrotate.d/nginx"
 
-if [ ! -f "$NGINX_ROTATE_CONF" ]; then
-    echo "Creating new Nginx log rotation configuration"
-    cat <<EOF | sudo tee "$NGINX_ROTATE_CONF"
-/var/log/nginx/*.log /var/log/apache2/access-nginx.log {
+sudo tee "$NGINX_ROTATE_CONF" >/dev/null <<'KB_NGINX_LOGROTATE' || exit 1
+/var/log/nginx/*.log {
     daily
-    size 100M
+    maxsize 1G
     missingok
     rotate 3
+    nodateext
     compress
     delaycompress
     notifempty
-    create 640 www-data adm
+    create 0640 www-data adm
     sharedscripts
+    prerotate
+        if [ -d /etc/logrotate.d/httpd-prerotate ]; then
+            run-parts /etc/logrotate.d/httpd-prerotate
+        fi
+    endscript
     postrotate
-        [ -s /run/nginx.pid ] && kill -USR1 \`cat /run/nginx.pid\`
+        if systemctl is-active --quiet nginx.service; then
+            systemctl kill --kill-who=main --signal=USR1 nginx.service
+        fi
     endscript
 }
-EOF
-else
-    echo "Updating existing Nginx log rotation configuration"
-
-    # Update rotate parameter
-    if grep -q "^[[:space:]]*rotate[[:space:]]" "$NGINX_ROTATE_CONF"; then
-        sudo sed -i 's/^\([[:space:]]*rotate[[:space:]]*\)[0-9]\+/\13/' "$NGINX_ROTATE_CONF"
-    else
-        sudo sed -i '/daily/a \    rotate 3' "$NGINX_ROTATE_CONF"
-    fi
-
-    # Update size parameter
-    if grep -q "^[[:space:]]*size[[:space:]]" "$NGINX_ROTATE_CONF"; then
-        sudo sed -i 's/^\([[:space:]]*size[[:space:]]*\)[0-9]\+[kKmMgG]\?/\120M/' "$NGINX_ROTATE_CONF"
-    else
-        sudo sed -i '/daily/a \    size 100M' "$NGINX_ROTATE_CONF"
-    fi
-fi
-
+KB_NGINX_LOGROTATE
 
 # Display the final configuration
 echo "Current log rotation configuration:"
@@ -7661,7 +7868,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "4.03";
+    echo "4.06";
     exit;
 }
 
@@ -7737,7 +7944,8 @@ if (\$type == "access_log") {
         echo "no log";
         exit;
     }
-    \$cmd = sprintf('tail -n 1000 %s 2>/dev/null', escapeshellarg(\$log_file));
+    \$line_limit = (\$log_kind === "") ? 1000 : 5000;
+    \$cmd = sprintf('tail -n %d %s 2>/dev/null', \$line_limit, escapeshellarg(\$log_file));
     \$out = shell_exec(\$cmd);
     echo (\$out === null || \$out === false) ? '' : \$out;
     exit;
@@ -7909,7 +8117,13 @@ if (\$type == "check_host") {
     exit;
 }
 
-if (\$type == "log_download" || \$type == "log_download_error"){
+\$log_download_kinds = [
+    "log_download" => "access",
+    "log_download_error" => "error",
+    "log_download_verified" => "verified.access",
+    "log_download_passed" => "passed.access",
+];
+if (isset(\$log_download_kinds[\$type])) {
 
     if (!\$domain_no_www) {
         die("no domain arg");
@@ -7918,7 +8132,7 @@ if (\$type == "log_download" || \$type == "log_download_error"){
         die("Invalid domain");
     }
 
-    \$kind = (\$type == "log_download_error") ? "error" : "access";
+    \$kind = \$log_download_kinds[\$type];
     \$log_file = '/var/log/apache2/' . \$domain_no_www . '.' . \$kind . '.log';
 
     \$size_cmd = sprintf(
@@ -7952,23 +8166,9 @@ if (\$type == "log_download" || \$type == "log_download_error"){
     exit;
 }
 
-\$command = "";
+\$output = array();
 if (\$type == "install") {
     \$command = "sudo /opt/killbot/install.sh";
-}
-if (\$type == "ensite") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain);
-if (\$type == "ensitep") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain) . " p";
-if (\$type == "dissite") \$command = "sudo /etc/init.d/kb dissite " . escapeshellarg((string) \$domain);
-if (\$type == "a2dissite") \$command = "sudo /etc/init.d/kb a2dissite " . escapeshellarg((string) \$domain);
-if (\$type == "cert_del") \$command = "sudo /etc/init.d/kb cert_del " . escapeshellarg((string) \$domain);
-if (\$type == "remove") \$command = "sudo /etc/init.d/kb remove " . escapeshellarg((string) \$domain);
-
-if (!\$command) {
-    echo "no command"; 
-    exit;
-}
-
-if (\$type == "install"){
     if (\$domain) \$command .= " -d " . escapeshellarg(\$domain);
     if (\$cdn_domain) \$command .= " -cdn " . escapeshellarg(\$cdn_domain);
     if (\$cdn_paths) \$command .= " -cdnp " . escapeshellarg(\$cdn_paths);
@@ -7986,122 +8186,129 @@ if (\$type == "install"){
     if (\$https)      \$command .= " -https " . escapeshellarg(\$https);
     \$command .= " -le " . escapeshellarg((string) \$le);
     \$command .= " -www " . escapeshellarg((string) \$www);
-}
 
-\$command .= " 2>&1";
-
-\$output = array();
-exec(\$command,\$output,\$return_var);
-
-if (\$type == "install") {
-
-// install.sh has already given these directories to www-data.
-\$settings_dir = "/opt/killbot/settings/{\$domain_no_www}";
-if (!is_dir(\$settings_dir)) {
-    mkdir(\$settings_dir, 0755, true);
-}
-
-\$urls_ip_file = \$settings_dir . "/official_allowed_ip_urls.txt";
-
-// Handle saving official_bots_urls
-if (\$domain && !empty(\$official_bots_urls)) {
-    
-    // Split URLs by comma and save each on its own line
-    \$urls = array_map('trim', explode(',', \$official_bots_urls));
-    
-    // Filter empty lines
-    \$urls = array_filter(\$urls, function(\$url) {
-        return !empty(\$url);
-    });
-    
-    // Save to the file (overwrite)
-    \$content = implode("\n", \$urls);
-    if (file_put_contents(\$urls_ip_file, \$content) !== false) {
-        echo "OK: URLs saved to " . \$urls_ip_file . "\n";
-        echo "Saved " . count(\$urls) . " URLs:\n";
-       // print_r(\$urls);
-
-        // Run in the background — PHP does not wait
-        \$log_file = '/var/log/killbot/official_allowed_ips_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', \$domain_no_www) . '.log';
-        \$cmd = sprintf(
-            'nohup /opt/killbot/official_allowed_ips.sh %s >> %s 2>&1 </dev/null &',
-            escapeshellarg(\$domain_no_www),
-            escapeshellarg(\$log_file)
-        );
-        exec(\$cmd);
-        echo "OK: parsing started in background (log: {\$log_file})\n";
-
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$urls_ip_file . "\n";
+    \$settings_dir = "/opt/killbot/settings/{\$domain_no_www}";
+    if (!is_dir(\$settings_dir)) {
+        mkdir(\$settings_dir, 0755, true);
     }
-}
 
-if (empty(\$official_bots_urls)){
-    if (file_exists(\$urls_ip_file)) {
-        if (unlink(\$urls_ip_file)) {
-            echo "File deleted successfully: \$urls_ip_file";
+    \$urls_ip_file = \$settings_dir . "/official_allowed_ip_urls.txt";
+
+    // Handle saving official_bots_urls
+    if (\$domain && !empty(\$official_bots_urls)) {
+
+        // Split URLs by comma and save each on its own line
+        \$urls = array_map('trim', explode(',', \$official_bots_urls));
+
+        // Filter empty lines
+        \$urls = array_filter(\$urls, function(\$url) {
+            return !empty(\$url);
+        });
+
+        // Save to the file (overwrite)
+        \$content = implode("\n", \$urls);
+        if (file_put_contents(\$urls_ip_file, \$content) !== false) {
+            echo "OK: URLs saved to " . \$urls_ip_file . "\n";
+            echo "Saved " . count(\$urls) . " URLs:\n";
+           // print_r(\$urls);
+
+            // Run in the background — PHP does not wait
+            \$log_file = '/var/log/killbot/official_allowed_ips_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', \$domain_no_www) . '.log';
+            \$cmd = sprintf(
+                'nohup /opt/killbot/official_allowed_ips.sh %s >> %s 2>&1 </dev/null &',
+                escapeshellarg(\$domain_no_www),
+                escapeshellarg(\$log_file)
+            );
+            exec(\$cmd);
+            echo "OK: parsing started in background (log: {\$log_file})\n";
+
         } else {
-            echo "Failed to delete file: \$urls_ip_file";
+            echo "ERROR: Failed to save URLs to " . \$urls_ip_file . "\n";
         }
     }
-}
 
-// Path to the file that lists forbidden URL paths (if a regulator requires blocking them)
-\$disallowed_paths_file = \$settings_dir . "/disallowed_paths.txt";
-
-if (\$domain && !empty(\$disallowed_paths)) {
-    
-    // Split paths by comma and save each on its own line
-    \$paths = array_map('trim', explode(',', \$disallowed_paths));
-    
-    // Filter empty lines
-    \$paths = array_filter(\$paths, function(\$path) {
-        return !empty(\$path);
-    });
-    
-    // Save to the file (overwrite)
-    \$content = implode("\n", \$paths);
-    if (file_put_contents(\$disallowed_paths_file, \$content) !== false) {
-        echo "OK: URLs saved to " . \$disallowed_paths_file . "\n";
-        echo "Saved " . count(\$paths) . " paths:\n";
-       // print_r(\$paths);       
-
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$disallowed_paths_file . "\n";
-    }
-}
-
-if (empty(\$disallowed_paths)){
-    if (file_exists(\$disallowed_paths_file)) {
-        if (unlink(\$disallowed_paths_file)) {
-            echo "File deleted successfully: \$disallowed_paths_file";
-        } else {
-            echo "Failed to delete file: \$disallowed_paths_filee";
+    if (empty(\$official_bots_urls)){
+        if (file_exists(\$urls_ip_file)) {
+            if (unlink(\$urls_ip_file)) {
+                echo "File deleted successfully: \$urls_ip_file";
+            } else {
+                echo "Failed to delete file: \$urls_ip_file";
+            }
         }
     }
-}
 
-\$dns_bots_allowed_file = \$settings_dir . "/dns_bots_allowed.txt";
+    // Path to the file that lists forbidden URL paths (if a regulator requires blocking them)
+    \$disallowed_paths_file = \$settings_dir . "/disallowed_paths.txt";
 
-if (\$domain && !empty(\$dns_bots_allowed)) {
-    
-    if (file_put_contents(\$dns_bots_allowed_file, \$dns_bots_allowed) !== false) {
-        echo "OK: URLs saved to " . \$dns_bots_allowed_file . "\n";
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$dns_bots_allowed_file . "\n";
-    }
-}
+    if (\$domain && !empty(\$disallowed_paths)) {
 
-if (empty(\$dns_bots_allowed)){
-    if (file_exists(\$dns_bots_allowed_file)) {
-        if (unlink(\$dns_bots_allowed_file)) {
-            echo "File deleted successfully: \$dns_bots_allowed_file";
+        // Split paths by comma and save each on its own line
+        \$paths = array_map('trim', explode(',', \$disallowed_paths));
+
+        // Filter empty lines
+        \$paths = array_filter(\$paths, function(\$path) {
+            return !empty(\$path);
+        });
+
+        // Save to the file (overwrite)
+        \$content = implode("\n", \$paths);
+        if (file_put_contents(\$disallowed_paths_file, \$content) !== false) {
+            echo "OK: URLs saved to " . \$disallowed_paths_file . "\n";
+            echo "Saved " . count(\$paths) . " paths:\n";
+           // print_r(\$paths);
+
         } else {
-            echo "Failed to delete file: \$dns_bots_allowed_filee";
+            echo "ERROR: Failed to save URLs to " . \$disallowed_paths_file . "\n";
         }
     }
-}
 
+    if (empty(\$disallowed_paths)){
+        if (file_exists(\$disallowed_paths_file)) {
+            if (unlink(\$disallowed_paths_file)) {
+                echo "File deleted successfully: \$disallowed_paths_file";
+            } else {
+                echo "Failed to delete file: \$disallowed_paths_filee";
+            }
+        }
+    }
+
+    \$dns_bots_allowed_file = \$settings_dir . "/dns_bots_allowed.txt";
+
+    if (\$domain && !empty(\$dns_bots_allowed)) {
+
+        if (file_put_contents(\$dns_bots_allowed_file, \$dns_bots_allowed) !== false) {
+            echo "OK: URLs saved to " . \$dns_bots_allowed_file . "\n";
+        } else {
+            echo "ERROR: Failed to save URLs to " . \$dns_bots_allowed_file . "\n";
+        }
+    }
+
+    if (empty(\$dns_bots_allowed)){
+        if (file_exists(\$dns_bots_allowed_file)) {
+            if (unlink(\$dns_bots_allowed_file)) {
+                echo "File deleted successfully: \$dns_bots_allowed_file";
+            } else {
+                echo "Failed to delete file: \$dns_bots_allowed_filee";
+            }
+        }
+    }
+
+    exec(\$command . " 2>&1", \$output, \$return_var);
+} else {
+    \$command = "";
+    if (\$type == "ensite") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain);
+    if (\$type == "ensitep") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain) . " p";
+    if (\$type == "dissite") \$command = "sudo /etc/init.d/kb dissite " . escapeshellarg((string) \$domain);
+    if (\$type == "a2dissite") \$command = "sudo /etc/init.d/kb a2dissite " . escapeshellarg((string) \$domain);
+    if (\$type == "cert_del") \$command = "sudo /etc/init.d/kb cert_del " . escapeshellarg((string) \$domain);
+    if (\$type == "remove") \$command = "sudo /etc/init.d/kb remove " . escapeshellarg((string) \$domain);
+
+    if (!\$command) {
+        echo "no command";
+        exit;
+    }
+
+    exec(\$command . " 2>&1", \$output, \$return_var);
 }
 
 print_r(\$output);
@@ -8198,7 +8405,7 @@ echo "# Clean unuser certs for KillBot
 #* * * * * root /opt/killbot/f2b/check_apache_and_block.sh>/var/log/killbot/check_apache_and_block.log
 # scanner-404.sh is not scheduled: 404 counts also match a search bot re-crawling removed pages
 # scanner-probe is paused while investigating server latency.
-#*/5 * * * * root /opt/killbot/f2b/scanner-probe.sh run >> /var/log/killbot/scanner-probe-cron-run.log
+*/5 * * * * root /opt/killbot/f2b/scanner-probe.sh run >> /var/log/killbot/scanner-probe-cron-run.log
 0 0 * * * root /opt/killbot/official_allowed_ips.sh >> /var/log/killbot/official_allowed_ips.log 2>&1
 */5 * * * * www-data /usr/bin/find /run/killbot/rdns -maxdepth 1 -type f -mmin +10 -delete
 0 2 * * 0 root rm -rf /var/log/killbot/*
@@ -8213,7 +8420,8 @@ sudo tee /etc/cron.d/killbot-common >/dev/null <<'KB_COMMON_CRON'
 30 */2 * * * root /opt/killbot/f2b/subnet-monitor.sh clear >> /var/log/killbot/subnet-monitor-cron-clear.log
 3 */3 * * * root /opt/killbot/f2b/unblock_all_countries.sh >> /var/log/killbot/unblock_all_countries.log
 */20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-apache-20min.status /etc/logrotate.d/apache2
-*/20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-nginx-20min.status /etc/logrotate.d/nginx
+# Share state with the system logrotate service to serialize rotations.
+* * * * * root /usr/sbin/logrotate /etc/logrotate.d/nginx
 KB_COMMON_CRON
 
 # flush iptables if any subnets were blocked
